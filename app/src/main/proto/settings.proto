@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+option java_package = "com.farminos.print";
+option java_multiple_files = true;
+
+enum Driver {
+  ESC_POS = 0;
+  CPCL = 1;
+  DUMMY = 2;
+}
+
+enum Interface {
+  BLUETOOTH = 0;
+  TCP_IP = 1;
+}
+
+enum DitherMode {
+  DITHER = 0;
+  THRESHOLD = 1;
+}
+
+enum ScalingMode {
+  FIT_WIDTH = 0;
+  FIT_PRINTABLE = 1;
+}
+
+message PrinterSettings {
+  bool enabled = 1;
+  Driver driver = 2;
+  int32 dpi = 3;
+  float width = 4;
+  float height = 5;
+  float margin_left = 6;
+  bool cut = 7;
+  float speed_limit = 8;
+  float cut_delay = 9;
+  float margin_right = 10;
+  float margin_top = 11;
+  float margin_bottom = 12;
+  string address = 13; // only for tcp/ip printers
+  string name = 14; // only for tcp/ip printers
+  Interface interface = 15;
+  bool keep_alive = 16;
+  bool skip_white_lines_at_page_end = 17;
+  DitherMode dither_mode = 18;
+  int32 chunk_size = 19;
+  int32 connect_timeout_ms = 20;
+  int32 retry_count = 21;
+  bool auto_reconnect = 22;
+  int32 print_density = 23;
+  int32 paper_width_mm = 24;
+  ScalingMode scaling_mode = 25;
+}
+
+message Settings {
+  string default_printer = 1;
+  // bluetooth printers: mac address -> settings; ip printers: uuid -> settings
+  map<string, PrinterSettings> printers = 2;
+  bool auto_print_enabled = 3;
+  string watch_filename_pattern = 4;
+  int64 last_watched_download_id = 5;
+}

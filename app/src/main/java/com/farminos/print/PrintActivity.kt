@@ -1,0 +1,657 @@
+package com.farminos.print
+
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Base64
+import android.webkit.WebView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.ui.Modifier
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import androidx.datastore.core.CorruptionException
+import androidx.datastore.core.DataStore
+import androidx.datastore.core.Serializer
+import androidx.datastore.dataStore
+import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.lifecycleScope
+import com.google.protobuf.InvalidProtocolBufferException
+import com.izettle.html2bitmap.Html2Bitmap
+import com.izettle.html2bitmap.Html2BitmapConfigurator
+import com.izettle.html2bitmap.content.WebViewContent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import com.farminos.print.render.PaperPresets
+import com.farminos.print.service.PrintForegroundService
+import com.farminos.print.debug.DebugPrinterSetup
+import com.farminos.print.queue.PrintQueueRepository
+import com.farminos.print.OpenESCPOSPrintService
+import android.os.PowerManager
+import android.provider.Settings as AndroidSettings
+import androidx.core.net.toUri
+import org.json.JSONArray
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.UUID
+
+object SettingsSerializer : Serializer<Settings> {
+    override val defaultValue: Settings = Settings.getDefaultInstance()
+
+    override suspend fun readFrom(input: InputStream): Settings {
+        try {
+            return Settings.parseFrom(input)
+        } catch (exception: InvalidProtocolBufferException) {
+            throw CorruptionException("Cannot read proto.", exception)
+        }
+    }
+
+    override suspend fun writeTo(
+        t: Settings,
+        output: OutputStream,
+    ) = t.writeTo(output)
+}
+
+val Context.settingsDataStore: DataStore<Settings> by dataStore(
+    fileName = "settings.pb",
+    serializer = SettingsSerializer,
+)
+
+class PrintActivity : ComponentActivity() {
+    private var pendingPdfUri: Uri? = null
+    private val bluetoothBroadcastReceiver = BluetoothBroadcastReceiver(this)
+    private val appCoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val activityResultLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult(),
+        ) {
+            updatePrintersList()
+        }
+    private val requestPermissionLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions(),
+        ) {
+            updatePrintersList()
+        }
+    var bluetoothAllowed: MutableStateFlow<Boolean> = MutableStateFlow(false)
+    var bluetoothEnabled: MutableStateFlow<Boolean> = MutableStateFlow(false)
+
+    fun updateDefaultPrinter(address: String) {
+        appCoroutineScope.launch {
+            this@PrintActivity.settingsDataStore.updateData { currentSettings ->
+                currentSettings
+                    .toBuilder()
+                    .setDefaultPrinter(address)
+                    .build()
+            }
+            maybeStartBackgroundService()
+            retryPendingPdfPrint()
+        }
+    }
+
+    fun updatePrinterSetting(
+        uuid: String,
+        updater: (ps: PrinterSettings.Builder) -> PrinterSettings.Builder,
+    ) {
+        appCoroutineScope.launch {
+            this@PrintActivity.settingsDataStore.updateData { currentSettings ->
+                val builder = currentSettings.toBuilder()
+                val printerBuilder = (builder.printersMap[uuid] ?: PrinterSettings.getDefaultInstance()).toBuilder()
+                builder.putPrinters(uuid, updater(printerBuilder).build())
+                return@updateData builder.build()
+            }
+            retryPendingPdfPrint()
+        }
+    }
+
+    fun addPrinterSetting() {
+        appCoroutineScope.launch {
+            this@PrintActivity.settingsDataStore.updateData { currentSettings ->
+                val uuid = UUID.randomUUID().toString()
+                val builder = currentSettings.toBuilder()
+                builder.putPrinters(
+                    uuid,
+                    DEFAULT_PRINTER_SETTINGS.toBuilder().setInterface(Interface.TCP_IP).build(),
+                )
+                return@updateData builder.build()
+            }
+        }
+    }
+
+    fun deletePrinterSetting(uuid: String) {
+        appCoroutineScope.launch {
+            this@PrintActivity.settingsDataStore.updateData { currentSettings ->
+                val builder = currentSettings.toBuilder()
+                builder.removePrinters(uuid)
+                if (uuid == builder.defaultPrinter) {
+                    builder.defaultPrinter = ""
+                }
+                return@updateData builder.build()
+            }
+        }
+    }
+
+    fun updateGlobalSetting(updater: (Settings.Builder) -> Settings.Builder) {
+        appCoroutineScope.launch {
+            settingsDataStore.updateData { current ->
+                updater(current.toBuilder()).build()
+            }
+            maybeStartBackgroundService()
+        }
+    }
+
+    private fun maybeStartBackgroundService() {
+        appCoroutineScope.launch {
+            val settings: com.farminos.print.Settings = settingsDataStore.data.first()
+            if (settings.autoPrintEnabled && settings.defaultPrinter.isNotBlank()) {
+                PrintForegroundService.start(this@PrintActivity)
+            }
+        }
+    }
+
+    fun requestBatteryOptimizationExemption() {
+        val powerManager = getSystemService(POWER_SERVICE) as PowerManager
+        if (!powerManager.isIgnoringBatteryOptimizations(packageName)) {
+            val intent =
+                Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = "package:$packageName".toUri()
+                }
+            startActivity(intent)
+        }
+    }
+    fun printTestPage(uuid: String) {
+        val pages = JSONArray()
+        pages.put("<html><body><div style=\"font-size: 70vw; margin: 0 auto\">\uD83D\uDDA8️</div></body></html>")
+        lifecycleScope.launch(Dispatchers.IO) {
+            runOrToast {
+                printHtml(pages, uuid)
+            }
+        }
+    }
+
+    private fun updatePrintersList() {
+        val allowed =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ActivityCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        bluetoothAllowed.update { allowed }
+        if (!allowed) {
+            return
+        }
+        val bluetoothManager =
+            ContextCompat.getSystemService(this, BluetoothManager::class.java)
+                ?: return
+        val bluetoothAdapter = bluetoothManager.adapter ?: return
+        bluetoothEnabled.update {
+            bluetoothAdapter.isEnabled
+        }
+        lifecycleScope.launch {
+            bluetoothAdapter.bondedDevices
+                .filter { it.bluetoothClass.deviceClass == 1664 } // 1664 is major 0x600 (IMAGING) + minor 0x80 (PRINTER)
+                .forEach {
+                    this@PrintActivity.settingsDataStore.updateData { currentSettings ->
+                        val settingsBuilder = currentSettings.toBuilder()
+                        if (!currentSettings.printersMap.contains(it.address)) {
+                            val printerBuilder =
+                                if (PaperPresets.isEpsonMobile(it.name)) {
+                                    PaperPresets.epsonTmP20Defaults(DEFAULT_PRINTER_SETTINGS.toBuilder())
+                                } else if (it.name.startsWith("CMP_")) {
+                                    DEFAULT_PRINTER_SETTINGS
+                                        .toBuilder()
+                                        .setDriver(Driver.CPCL)
+                                        .setKeepAlive(true)
+                                } else {
+                                    DEFAULT_PRINTER_SETTINGS.toBuilder()
+                                }
+                            val newPrinter =
+                                printerBuilder
+                                    .setInterface(Interface.BLUETOOTH)
+                                    .setAddress(it.address)
+                                    .setName(it.name)
+                                    .setEnabled(true)
+                                    .build()
+                            settingsBuilder.putPrinters(it.address, newPrinter)
+                            if (settingsBuilder.defaultPrinter.isBlank()) {
+                                settingsBuilder.defaultPrinter = it.address
+                            }
+                        }
+                        return@updateData settingsBuilder.build()
+                    }
+                }
+        }
+    }
+
+    private suspend fun runOrToast(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (exception: Exception) {
+            exception.printStackTrace()
+            val message = exception.message ?: exception.toString()
+            this@PrintActivity.runOnUiThread {
+                Toast.makeText(this@PrintActivity, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updatePrintersList()
+        maybeStartBackgroundService()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        updatePrintersList()
+
+        registerReceiver(
+            bluetoothBroadcastReceiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+        )
+
+        when {
+            isIncomingPdfIntent(intent) -> {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val queued = runCatching { handleViewPdf(intent) }.getOrElse { exception ->
+                        runOnUiThread {
+                            Toast.makeText(this@PrintActivity, exception.message ?: "Print failed", Toast.LENGTH_LONG).show()
+                        }
+                        false
+                    }
+                    if (queued) {
+                        runOnUiThread {
+                            Toast.makeText(this@PrintActivity, "Print job queued", Toast.LENGTH_SHORT).show()
+                            finish()
+                        }
+                    } else {
+                        runOnUiThread { showSetupForPendingPdf(intent) }
+                    }
+                }
+            }
+            isPrintIntentHtml(intent) -> {
+                val content: String? = intent.getStringExtra("content")
+                if (content == null) {
+                    Toast
+                        .makeText(this, "No content provided for printing", Toast.LENGTH_SHORT)
+                        .show()
+                    finish()
+                } else {
+                    val pages: JSONArray? =
+                        try {
+                            JSONArray(decompress(Base64.decode(content, Base64.DEFAULT)))
+                        } catch (exception: Exception) {
+                            Toast
+                                .makeText(this, "Could not decode url: ${exception.message}", Toast.LENGTH_SHORT)
+                                .show()
+                            null
+                        }
+                    if (pages == null) {
+                        finish()
+                        return
+                    }
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        runOrToast {
+                            printHtml(pages)
+                        }
+                        finish()
+                    }
+                }
+            }
+            intent.action.equals(Intent.ACTION_SEND) && intent.type == "application/pdf" -> {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val queued = runCatching { handleSendPdf(intent) }.getOrDefault(false)
+                    if (queued) {
+                        runOnUiThread {
+                            Toast.makeText(this@PrintActivity, "Print job queued", Toast.LENGTH_SHORT).show()
+                            finish()
+                        }
+                    } else {
+                        runOnUiThread { showSetupForPendingPdf(intent) }
+                    }
+                }
+            }
+            intent.action.equals(Intent.ACTION_SEND) && intent.type?.startsWith("image/") == true -> {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    handleSendImage(intent)
+                    finish()
+                }
+            }
+            intent.action.equals(Intent.ACTION_SEND_MULTIPLE) && intent.type?.startsWith("image/") == true -> {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    handleSendMultipleImages(intent)
+                    finish()
+                }
+            }
+            else -> {
+                setContent {
+                    Box(Modifier.safeDrawingPadding()) {
+                        SettingsScreen(context = this@PrintActivity)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun handleSendPdf(intent: Intent): Boolean {
+        val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        return if (uri != null) enqueuePdfUri(uri) else false
+    }
+
+    private suspend fun handleViewPdf(intent: Intent): Boolean {
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val uri = intent.data ?: IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        if (uri == null) {
+            throw Exception("No PDF file received.")
+        }
+        return enqueuePdfUri(uri)
+    }
+
+    private fun showSetupForPendingPdf(intent: Intent) {
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        pendingPdfUri = intent.data ?: IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        setContent {
+            Box(Modifier.safeDrawingPadding()) {
+                SettingsScreen(context = this@PrintActivity)
+            }
+        }
+        Toast.makeText(
+            this,
+            "Pair your printer in Bluetooth settings, then enable it and set as default below. The PDF will print automatically.",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+
+    private suspend fun retryPendingPdfPrint() {
+        val uri = pendingPdfUri ?: return
+        if (enqueuePdfUri(uri)) {
+            pendingPdfUri = null
+            runOnUiThread {
+                Toast.makeText(this@PrintActivity, "Print job queued", Toast.LENGTH_SHORT).show()
+                finish()
+            }
+        }
+    }
+
+    private suspend fun resolveDefaultPrinterId(): String? {
+        DebugPrinterSetup.ensureIfDebug(this)
+        val settings = settingsDataStore.data.first()
+        val currentDefault = settings.defaultPrinter
+        if (currentDefault.isNotBlank()) {
+            val printer = settings.printersMap[currentDefault]
+            if (printer != null && printer.enabled) return currentDefault
+        }
+        val firstEnabled = settings.printersMap.entries.firstOrNull { it.value.enabled }?.key
+        if (firstEnabled != null) {
+            settingsDataStore.updateData { it.toBuilder().setDefaultPrinter(firstEnabled).build() }
+            return firstEnabled
+        }
+        val firstAny = settings.printersMap.entries.firstOrNull()?.key ?: return null
+        settingsDataStore.updateData { current ->
+            val builder = current.toBuilder()
+            builder.setDefaultPrinter(firstAny)
+            builder.putPrinters(
+                firstAny,
+                current.printersMap[firstAny]!!.toBuilder().setEnabled(true).build(),
+            )
+            builder.build()
+        }
+        return firstAny
+    }
+
+    private fun isPrintIntentHtml(intent: Intent): Boolean {
+        if (!Intent.ACTION_VIEW.equals(intent.action)) return false
+        if (intent.scheme == "print-intent") return true
+        return intent.getStringExtra("content") != null
+    }
+
+    private fun isIncomingPdfIntent(intent: Intent): Boolean {
+        if (!Intent.ACTION_VIEW.equals(intent.action)) return false
+        if (isPrintIntentHtml(intent)) return false
+        val uri = intent.data ?: return intent.type == "application/pdf"
+        if (intent.type == "application/pdf") return true
+        val resolvedType = contentResolver.getType(uri)
+        if (resolvedType == "application/pdf") return true
+        val path = uri.lastPathSegment?.lowercase().orEmpty()
+        return path.endsWith(".pdf")
+    }
+
+    private suspend fun enqueuePdfUri(uri: Uri): Boolean {
+        val printerId = resolveDefaultPrinterId() ?: return false
+        val repository = PrintQueueRepository(this)
+        val local = File(repository.jobsDirectory(), "intent_${System.currentTimeMillis()}.pdf")
+        openPdfInputStream(this, uri)?.use { input ->
+            local.outputStream().use { output -> input.copyTo(output) }
+        } ?: throw Exception("Cannot read PDF")
+        repository.enqueue(
+            sourcePath = local.absolutePath,
+            printerId = printerId,
+            sourceUri = uri.toString(),
+            contentHash = repository.hashFile(local.absolutePath),
+        )
+        PrintForegroundService.start(this)
+        return true
+    }
+
+    private suspend fun handleSendImage(intent: Intent) {
+        IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let {
+            runOrToast {
+                printBitmaps(arrayListOf(it))
+            }
+        }
+    }
+
+    private suspend fun handleSendMultipleImages(intent: Intent) {
+        IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let {
+            runOrToast {
+                printBitmaps(it)
+            }
+        }
+    }
+
+    private suspend fun printBitmaps(uris: ArrayList<Uri>) {
+        val settings: com.farminos.print.Settings = settingsDataStore.data.first()
+        val uuid = settings.defaultPrinter
+        if (uuid == "" || uuid == null) {
+            throw Exception("Please configure a default printer.")
+        }
+        val printerSettings = settings.printersMap[uuid]
+        if (printerSettings == null) {
+            throw Exception("Could not find printer settings.")
+        }
+        val connectionManager = (application as OpenESCPOSPrintService).connectionManager
+        val instance = createDriver(this, printerSettings, connectionManager)
+        try {
+            uris.forEach {
+                val orientation =
+                    contentResolver.openInputStream(it)?.use { inputStream ->
+                        ExifInterface(inputStream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_UNDEFINED)
+                    } ?: ExifInterface.ORIENTATION_UNDEFINED
+                contentResolver.openInputStream(it)?.use { inputStream ->
+                    val bitmap = BitmapFactory.decodeStream(inputStream)
+                    val scaledBitmap = scaleBitmap(rotateBitmap(bitmap, orientation), printerSettings)
+                    instance.printBitmap(scaledBitmap)
+                }
+            }
+        } finally {
+            instance.disconnect()
+        }
+    }
+
+    private suspend fun printHtml(
+        pages: JSONArray,
+        printerUuid: String? = null,
+    ) {
+        val settings: com.farminos.print.Settings = settingsDataStore.data.first()
+        val uuid = printerUuid ?: settings.defaultPrinter
+        if (uuid == "" || uuid == null) {
+            throw Exception("Please configure a default printer.")
+        }
+        val printerSettings = settings.printersMap[uuid]
+        if (printerSettings == null) {
+            throw Exception("Could not find printer settings.")
+        }
+        val width = printerSettings.width
+        val marginLeft = printerSettings.marginLeft
+        val marginTop = printerSettings.marginTop
+        val marginRight = printerSettings.marginRight
+        val marginBottom = printerSettings.marginBottom
+        val dpi = printerSettings.dpi
+        val connectionManager = (application as OpenESCPOSPrintService).connectionManager
+        val instance = createDriver(this, printerSettings, connectionManager)
+        try {
+            renderPages(
+                this,
+                width,
+                dpi,
+                pages,
+                marginLeft,
+                marginTop,
+                marginRight,
+                marginBottom,
+            ).forEach {
+                instance.printBitmap(it)
+            }
+        } finally {
+            instance.disconnect()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        unregisterReceiver(bluetoothBroadcastReceiver)
+    }
+
+    fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requestPermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        }
+    }
+
+    fun requestBluetoothPermissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val permissions =
+                mutableListOf(
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_SCAN,
+                )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            requestPermissionLauncher.launch(permissions.toTypedArray())
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requestPermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        }
+    }
+
+    fun enableBluetooth() {
+        val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+        activityResultLauncher.launch(intent)
+    }
+
+    private class BluetoothBroadcastReceiver(
+        _context: PrintActivity,
+    ) : BroadcastReceiver() {
+        val activity = _context
+
+        override fun onReceive(
+            context: Context,
+            intent: Intent,
+        ) {
+            val action = intent.action
+
+            if (action.equals(BluetoothAdapter.ACTION_STATE_CHANGED)) {
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+
+                if (state == BluetoothAdapter.STATE_ON) {
+                    activity.bluetoothEnabled.update {
+                        true
+                    }
+                    Toast.makeText(context, "bluetooth is on.", Toast.LENGTH_SHORT).show()
+                }
+                if (state == BluetoothAdapter.STATE_OFF) {
+                    activity.bluetoothEnabled.update {
+                        false
+                    }
+                    Toast.makeText(context, "bluetooth is off.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+}
+
+private class Configurator : Html2BitmapConfigurator() {
+    override fun configureWebView(webview: WebView?) {
+        super.configureWebView(webview)
+        webview?.settings?.defaultTextEncodingName = "utf-8"
+    }
+}
+
+private fun renderHtml(
+    context: Context,
+    widthPixels: Int,
+    content: String,
+): Bitmap? =
+    Html2Bitmap
+        .Builder()
+        .setContext(context)
+        .setConfigurator(Configurator())
+        .setBitmapWidth(widthPixels)
+        .setContent(WebViewContent.html(content))
+        .setScreenshotDelay(500)
+        .setMeasureDelay(300)
+        .build()
+        .bitmap
+
+private fun renderPages(
+    context: Context,
+    width: Float,
+    dpi: Int,
+    pages: JSONArray,
+    marginLeft: Float,
+    marginTop: Float,
+    marginRight: Float,
+    marginBottom: Float,
+) = sequence {
+    val widthPx = cmToPixels(width, dpi)
+    val marginLeftPx = cmToPixels(marginLeft, dpi)
+    val marginTopPx = cmToPixels(marginTop, dpi)
+    val marginRightPx = cmToPixels(marginRight, dpi)
+    val marginBottomPx = cmToPixels(marginBottom, dpi)
+    val renderWidthPx = widthPx - marginLeftPx - marginRightPx
+    for (i in 0 until pages.length()) {
+        val page = pages.getString(i)
+        val bitmap = renderHtml(context, renderWidthPx, page)
+        if (bitmap != null) {
+            if (marginLeftPx == 0 && marginTopPx == 0 && marginRightPx == 0 && marginBottomPx == 0) {
+                yield(bitmap)
+            } else {
+                yield(addMargins(bitmap, marginLeftPx, marginTopPx, marginRightPx, marginBottomPx))
+            }
+        }
+    }
+}

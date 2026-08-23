@@ -1,0 +1,21 @@
+*.iml
+app/debug
+app/release
+.gradle
+/local.properties
+.idea/workspace.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+key.properties
+*.jks
+*.keystore
+*.apk
+*.idsig
+.kotlin/
+debug_render_output/
+/file.xml
+/Simplified Invoice*.pdf
