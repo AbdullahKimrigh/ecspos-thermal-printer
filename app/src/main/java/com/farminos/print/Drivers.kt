@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.ParcelFileDescriptor
 import com.farminos.print.bluetooth.BluetoothConnectionManager
+import com.farminos.print.bluetooth.isPrinterConnectionError
 import com.farminos.print.logging.PrintLogger
 import com.farminos.print.debug.DummyDriver
 
@@ -30,13 +31,18 @@ abstract class PrinterDriver(
             val elapsed = now - lastTime!!
             val duration = (cm / settings.speedLimit * 1000).toLong()
             Thread.sleep(Math.max(0, duration - elapsed))
+        } else if (lastTime != null) {
+            Thread.sleep(12)
         }
         lastTime = now
     }
 
     protected fun useDither(): Boolean = settings.ditherMode == DitherMode.DITHER
 
-    protected fun chunkSizePx(): Int = settings.chunkSize.takeIf { it > 0 } ?: 128
+    protected fun chunkSizePx(): Int {
+        val requested = settings.chunkSize.takeIf { it > 0 } ?: 192
+        return (requested.coerceIn(24, 240) / 8) * 8
+    }
 
     abstract fun printBitmap(bitmap: Bitmap)
 
@@ -62,7 +68,7 @@ class EscPosDriver(
     settings: PrinterSettings,
     connectionManager: BluetoothConnectionManager? = null,
 ) : PrinterDriver(context, settings, connectionManager) {
-    private val commands: EscPosPrinterCommandsWrapper
+    private var commands: EscPosPrinterCommandsWrapper
 
     private fun getBluetoothSocket(settings: PrinterSettings): com.dantsu.escposprinter.connection.bluetooth.BluetoothConnection {
         if (connectionManager != null) {
@@ -82,7 +88,9 @@ class EscPosDriver(
                 )!!
             val device = bluetoothManager.adapter.getRemoteDevice(settings.address)
             socket = com.dantsu.escposprinter.connection.bluetooth.BluetoothConnection(device)
-            app.escPosBluetoothSockets[settings.address] = socket
+            if (settings.keepAlive) {
+                app.escPosBluetoothSockets[settings.address] = socket
+            }
         }
         return socket
     }
@@ -108,58 +116,98 @@ class EscPosDriver(
     }
 
     init {
+        commands = openCommands()
+        PrintLogger.info(PrintLogger.TAG_ESCPOS, "Driver initialized", "printer" to settings.name)
+    }
+
+    private fun openCommands(): EscPosPrinterCommandsWrapper {
         val socket =
             when (settings.`interface`) {
                 Interface.BLUETOOTH -> getBluetoothSocket(settings)
                 Interface.TCP_IP -> getTcpSocket(settings)
                 else -> throw Exception("Unknown interface")
             }
+        val wrapper = EscPosPrinterCommandsWrapper(socket)
         if (!socket.isConnected) {
-            socket.connect()
+            wrapper.connect()
+        } else {
+            runCatching { wrapper.connect() }
         }
-        commands = EscPosPrinterCommandsWrapper(socket)
-        disconnectOnError {
-            commands.connect()
-            commands.reset()
-            if (settings.printDensity > 0) {
-                commands.setPrintDensity(settings.printDensity)
-            }
+        wrapper.reset()
+        if (settings.printDensity > 0) {
+            wrapper.setPrintDensity(settings.printDensity)
         }
-        PrintLogger.info(PrintLogger.TAG_ESCPOS, "Driver initialized", "printer" to settings.name)
+        return wrapper
+    }
+
+    private fun reconnectCommands() {
+        val manager = connectionManager
+        if (manager != null && settings.`interface` == Interface.BLUETOOTH) {
+            manager.reconnectEscPos(settings)
+        } else if (settings.`interface` == Interface.BLUETOOTH) {
+            val app: OpenESCPOSPrintService = context.applicationContext as OpenESCPOSPrintService
+            app.escPosBluetoothSockets.remove(settings.address)
+        } else {
+            val app: OpenESCPOSPrintService = context.applicationContext as OpenESCPOSPrintService
+            app.escPosTcpSockets.remove(settings.name)
+        }
+        Thread.sleep(250)
+        commands = openCommands()
     }
 
     override fun printBitmap(bitmap: Bitmap) {
+        var lastError: Exception? = null
+        repeat(3) { attempt ->
+            try {
+                printBitmapOnce(bitmap)
+                return
+            } catch (exception: Exception) {
+                lastError = exception
+                if (!isPrinterConnectionError(exception) || attempt == 2) {
+                    throw exception
+                }
+                PrintLogger.warn(
+                    PrintLogger.TAG_ESCPOS,
+                    "Broken connection, reconnecting",
+                    exception,
+                    "attempt" to attempt + 1,
+                )
+                reconnectCommands()
+            }
+        }
+        throw lastError ?: IllegalStateException("Print failed")
+    }
+
+    private fun printBitmapOnce(bitmap: Bitmap) {
+        val prepared = com.farminos.print.render.ThermalPdfConverter.padWidthToByte(bitmap)
         val heightPx = chunkSizePx()
-        val slices = bitmapSlices(bitmap, heightPx).toList()
         try {
-            slices.forEach { slice ->
-                disconnectOnError {
+            for (slice in bitmapSlices(prepared, heightPx)) {
+                try {
                     commands.printImage(
                         com.dantsu.escposprinter.EscPosPrinterCommands.bitmapToBytes(slice, useDither()),
                     )
+                    delayForLength(pixelsToCm(slice.height, settings.dpi))
+                } finally {
+                    if (slice !== prepared) recycleBitmaps(slice)
                 }
-                delayForLength(pixelsToCm(heightPx, settings.dpi))
             }
+            commands.feedPaper(32)
         } finally {
-            recycleBitmaps(*slices.filter { it !== bitmap }.toTypedArray())
+            if (prepared !== bitmap) recycleBitmaps(prepared)
         }
         if (settings.cut) {
-            disconnectOnError {
-                commands.cutPaper()
-            }
+            commands.cutPaper()
             if (settings.cutDelay > 0) {
                 Thread.sleep((settings.cutDelay * 1000).toLong())
                 lastTime = System.currentTimeMillis()
             }
         }
-        disconnectOnError {
-            commands.reset()
-        }
     }
 
     override fun disconnect(force: Boolean) {
         if (settings.keepAlive && !force) return
-        Thread.sleep(1000)
+        Thread.sleep(200)
         try {
             commands.disconnect()
         } finally {
@@ -189,6 +237,10 @@ private class EscPosPrinterCommandsWrapper(
     fun reset() = commands.reset()
 
     fun printImage(bytes: ByteArray) = commands.printImage(bytes)
+
+    fun feedPaper(dots: Int) {
+        commands.feedPaper(dots)
+    }
 
     fun cutPaper() = commands.cutPaper()
 

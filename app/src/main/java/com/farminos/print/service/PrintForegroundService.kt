@@ -24,12 +24,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class PrintForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val wake = Channel<Unit>(Channel.CONFLATED)
     private var drainJob: Job? = null
     private lateinit var repository: PrintQueueRepository
     private lateinit var processor: PrintQueueProcessor
@@ -40,7 +43,9 @@ class PrintForegroundService : Service() {
         super.onCreate()
         repository = PrintQueueRepository(this)
         connectionManager = BluetoothConnectionManager(this)
-        processor = PrintQueueProcessor(this, repository, connectionManager)
+        processor = PrintQueueProcessor(this, repository, connectionManager) { text ->
+            updateNotification(text)
+        }
         createNotificationChannel()
         PrintLogger.info(PrintLogger.TAG_SERVICE, "Foreground service created")
     }
@@ -89,14 +94,17 @@ class PrintForegroundService : Service() {
     }
 
     private fun startQueueDrain() {
-        if (drainJob?.isActive == true) return
+        if (drainJob?.isActive == true) {
+            wake.trySend(Unit)
+            return
+        }
         drainJob =
             serviceScope.launch {
                 PrintLogger.info(PrintLogger.TAG_QUEUE, "Queue drain started")
                 while (isActive) {
                     val processed = processor.processNextJob()
                     if (!processed) {
-                        kotlinx.coroutines.delay(2000)
+                        withTimeoutOrNull(400) { wake.receive() }
                     }
                 }
             }
@@ -115,14 +123,53 @@ class PrintForegroundService : Service() {
                     PdfDownloadWatcher(
                         context = this@PrintForegroundService,
                         repository = repository,
-                        onNewJob = { ensureRunning() },
+                        onNewPreviewJob = { jobId -> notifyPreviewReady(jobId) },
                     ).also { it.start() }
+            } else {
+                pdfWatcher?.scanAllSources()
             }
         }
     }
 
+    private fun notifyPreviewReady(jobId: Long) {
+        com.farminos.print.PreviewSignal.newJob.tryEmit(jobId)
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(previewNotificationId(jobId), buildPreviewNotification(jobId))
+    }
+
+    private fun buildPreviewNotification(jobId: Long): Notification {
+        val openIntent =
+            Intent(this, PrintActivity::class.java).apply {
+                action = PrintActivity.ACTION_VIEW_JOB
+                putExtra(PrintActivity.EXTRA_JOB_ID, jobId)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+        val pendingIntent =
+            PendingIntent.getActivity(
+                this,
+                jobId.toInt(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        return NotificationCompat
+            .Builder(this, PREVIEW_CHANNEL_ID)
+            .setContentTitle("New document ready to print")
+            .setContentText("Tap to preview and print")
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setContentIntent(pendingIntent)
+            .setFullScreenIntent(pendingIntent, true)
+            .setAutoCancel(true)
+            .build()
+    }
+
+    private fun previewNotificationId(jobId: Long): Int = (2_000_000 + (jobId % 1_000_000)).toInt()
+
     private fun ensureRunning() {
         updateNotification("Printing…")
+        wake.trySend(Unit)
+        startQueueDrain()
         com.farminos.print.work.PrintQueueDrainWorker.enqueue(this)
     }
 
@@ -152,13 +199,21 @@ class PrintForegroundService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel =
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
                     "Print Service",
                     NotificationManager.IMPORTANCE_LOW,
-                )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+                ),
+            )
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    PREVIEW_CHANNEL_ID,
+                    "New documents ready to print",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ),
+            )
         }
     }
 
@@ -166,6 +221,7 @@ class PrintForegroundService : Service() {
         const val ACTION_DRAIN_QUEUE = "com.farminos.print.action.DRAIN_QUEUE"
         const val ACTION_STOP = "com.farminos.print.action.STOP"
         private const val CHANNEL_ID = "print_service"
+        private const val PREVIEW_CHANNEL_ID = "pdf_preview_ready"
         private const val NOTIFICATION_ID = 1001
 
         fun start(context: Context) {

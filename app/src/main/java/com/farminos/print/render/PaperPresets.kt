@@ -36,6 +36,27 @@ object PaperPresets {
             .setPaperWidthMm(preset.widthMm)
             .setWidth(preset.widthCm)
 
+    fun printableWidthPx(settings: PrinterSettings): Int {
+        val dpi = settings.dpi.coerceAtLeast(1)
+        val fromDots =
+            when (settings.paperWidthMm) {
+                58 -> (dpi * 384) / 203
+                80 -> (dpi * 576) / 203
+                else -> 0
+            }
+        val raw =
+            if (fromDots > 0) {
+                fromDots
+            } else {
+                com.farminos.print.cmToDots(settings.width, dpi)
+            }
+        val printable =
+            raw -
+                com.farminos.print.cmToDots(settings.marginLeft, dpi) -
+                com.farminos.print.cmToDots(settings.marginRight, dpi)
+        return ThermalPdfConverter.alignWidthToByte(printable.coerceAtLeast(8))
+    }
+
     fun isEpsonMobile(name: String?): Boolean {
         if (name.isNullOrBlank()) return false
         val normalized = name.uppercase()
@@ -49,7 +70,8 @@ object PaperPresets {
         applyPreset(builder, MM58)
             .setKeepAlive(true)
             .setCut(false)
-            .setChunkSize(128)
+            .setChunkSize(192)
+            .setSpeedLimit(0f)
             .setAutoReconnect(true)
             .setRetryCount(3)
             .setConnectTimeoutMs(10000)

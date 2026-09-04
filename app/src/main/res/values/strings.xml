@@ -1,3 +1,6 @@
 <resources>
     <string name="app_name">Thermal Printer</string>
+    <string name="privacy_policy">Privacy policy</string>
+    <string name="privacy_policy_close">Close</string>
+    <string name="privacy_policy_text">Thermal Printer (com.amk.ecspos) prints receipts and labels to nearby ESC/POS and Citizen printers.\n\nData we store on this device\n• Printer names, Bluetooth addresses, and TCP addresses you add\n• Paper size and print settings\n• A local print queue of files you choose to print\n\nHow data is used\n• Bluetooth is used only to discover and send print jobs to paired printers.\n• Internet / local network access is used only to send print jobs to network printers you add.\n• PDFs and images stay on the device and are converted locally for printing. They are not uploaded to our servers.\n• Notifications, battery-optimization, and boot startup are used so queued jobs can finish in the background.\n\nWhat we do not do\n• No user accounts\n• No ads or analytics SDKs\n• No sale of personal data\n\nYou can clear all stored settings by uninstalling the app.</string>
 </resources>

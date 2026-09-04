@@ -21,10 +21,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import com.farminos.print.receiver.PrintPdfReceiver
 import androidx.datastore.core.CorruptionException
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.Serializer
@@ -82,6 +85,30 @@ class PrintActivity : ComponentActivity() {
     private var pendingPdfUri: Uri? = null
     private val bluetoothBroadcastReceiver = BluetoothBroadcastReceiver(this)
     private val appCoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    val previewJobId: MutableStateFlow<Long?> = MutableStateFlow(null)
+
+    fun confirmPreviewJob(
+        job: com.farminos.print.queue.PrintJobEntity,
+        printerId: String,
+        onDone: () -> Unit,
+    ) {
+        appCoroutineScope.launch {
+            val repository = PrintQueueRepository(this@PrintActivity)
+            repository.confirmPreview(job, printerId)
+            PrintForegroundService.start(this@PrintActivity)
+            runOnUiThread { onDone() }
+        }
+    }
+
+    fun deletePreviewJob(
+        job: com.farminos.print.queue.PrintJobEntity,
+        onDone: () -> Unit,
+    ) {
+        appCoroutineScope.launch {
+            PrintQueueRepository(this@PrintActivity).deleteJob(job)
+            runOnUiThread { onDone() }
+        }
+    }
     private val activityResultLauncher =
         registerForActivityResult(
             ActivityResultContracts.StartActivityForResult(),
@@ -93,6 +120,20 @@ class PrintActivity : ComponentActivity() {
             ActivityResultContracts.RequestMultiplePermissions(),
         ) {
             updatePrintersList()
+            maybeStartBackgroundService()
+        }
+    private val downloadsTreeLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.OpenDocumentTree(),
+        ) { uri ->
+            if (uri != null) {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+                updateGlobalSetting { it.setDownloadsTreeUri(uri.toString()) }
+                maybeStartBackgroundService()
+            }
         }
     var bluetoothAllowed: MutableStateFlow<Boolean> = MutableStateFlow(false)
     var bluetoothEnabled: MutableStateFlow<Boolean> = MutableStateFlow(false)
@@ -212,9 +253,16 @@ class PrintActivity : ComponentActivity() {
             bluetoothAdapter.isEnabled
         }
         lifecycleScope.launch {
+            // List every paired Bluetooth device, not just ones the OS reports as class 1664
+            // (major 0x600 IMAGING + minor 0x80 PRINTER) — many thermal printers misreport
+            // their class, so filtering on it hides real printers from the picker.
             bluetoothAdapter.bondedDevices
-                .filter { it.bluetoothClass.deviceClass == 1664 } // 1664 is major 0x600 (IMAGING) + minor 0x80 (PRINTER)
                 .forEach {
+                    // Devices the OS or a name heuristic recognizes as a printer are enabled and
+                    // may become the default automatically; other paired devices (headsets,
+                    // phones, etc.) still show up in the list so the user can pick one manually
+                    // if it turns out to be a printer that misreports its Bluetooth class.
+                    val looksLikePrinter = it.bluetoothClass.deviceClass == 1664 || PaperPresets.isEpsonMobile(it.name) || it.name.startsWith("CMP_")
                     this@PrintActivity.settingsDataStore.updateData { currentSettings ->
                         val settingsBuilder = currentSettings.toBuilder()
                         if (!currentSettings.printersMap.contains(it.address)) {
@@ -234,10 +282,10 @@ class PrintActivity : ComponentActivity() {
                                     .setInterface(Interface.BLUETOOTH)
                                     .setAddress(it.address)
                                     .setName(it.name)
-                                    .setEnabled(true)
+                                    .setEnabled(looksLikePrinter)
                                     .build()
                             settingsBuilder.putPrinters(it.address, newPrinter)
-                            if (settingsBuilder.defaultPrinter.isBlank()) {
+                            if (looksLikePrinter && settingsBuilder.defaultPrinter.isBlank()) {
                                 settingsBuilder.defaultPrinter = it.address
                             }
                         }
@@ -275,61 +323,36 @@ class PrintActivity : ComponentActivity() {
         )
 
         when {
+            intent.action == ACTION_VIEW_JOB -> {
+                val jobId = intent.getLongExtra(EXTRA_JOB_ID, -1L)
+                if (jobId >= 0) previewJobId.value = jobId
+                showMainUi()
+            }
+            isOdooTemplateIntent(intent) -> {
+                handleOdooTemplate(intent)
+            }
             isIncomingPdfIntent(intent) -> {
                 lifecycleScope.launch(Dispatchers.IO) {
-                    val queued = runCatching { handleViewPdf(intent) }.getOrElse { exception ->
+                    val jobId = runCatching { handleViewPdf(intent) }.getOrElse { exception ->
                         runOnUiThread {
                             Toast.makeText(this@PrintActivity, exception.message ?: "Print failed", Toast.LENGTH_LONG).show()
                         }
-                        false
+                        null
                     }
-                    if (queued) {
-                        runOnUiThread {
-                            Toast.makeText(this@PrintActivity, "Print job queued", Toast.LENGTH_SHORT).show()
-                            finish()
-                        }
+                    if (jobId != null) {
+                        previewJobId.value = jobId
+                        runOnUiThread { showMainUi() }
                     } else {
                         runOnUiThread { showSetupForPendingPdf(intent) }
                     }
                 }
             }
-            isPrintIntentHtml(intent) -> {
-                val content: String? = intent.getStringExtra("content")
-                if (content == null) {
-                    Toast
-                        .makeText(this, "No content provided for printing", Toast.LENGTH_SHORT)
-                        .show()
-                    finish()
-                } else {
-                    val pages: JSONArray? =
-                        try {
-                            JSONArray(decompress(Base64.decode(content, Base64.DEFAULT)))
-                        } catch (exception: Exception) {
-                            Toast
-                                .makeText(this, "Could not decode url: ${exception.message}", Toast.LENGTH_SHORT)
-                                .show()
-                            null
-                        }
-                    if (pages == null) {
-                        finish()
-                        return
-                    }
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        runOrToast {
-                            printHtml(pages)
-                        }
-                        finish()
-                    }
-                }
-            }
             intent.action.equals(Intent.ACTION_SEND) && intent.type == "application/pdf" -> {
                 lifecycleScope.launch(Dispatchers.IO) {
-                    val queued = runCatching { handleSendPdf(intent) }.getOrDefault(false)
-                    if (queued) {
-                        runOnUiThread {
-                            Toast.makeText(this@PrintActivity, "Print job queued", Toast.LENGTH_SHORT).show()
-                            finish()
-                        }
+                    val jobId = runCatching { handleSendPdf(intent) }.getOrNull()
+                    if (jobId != null) {
+                        previewJobId.value = jobId
+                        runOnUiThread { showMainUi() }
                     } else {
                         runOnUiThread { showSetupForPendingPdf(intent) }
                     }
@@ -348,23 +371,53 @@ class PrintActivity : ComponentActivity() {
                 }
             }
             else -> {
-                setContent {
-                    Box(Modifier.safeDrawingPadding()) {
-                        SettingsScreen(context = this@PrintActivity)
-                    }
-                }
+                showMainUi()
             }
         }
     }
 
-    private suspend fun handleSendPdf(intent: Intent): Boolean {
-        val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-        return if (uri != null) enqueuePdfUri(uri) else false
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == ACTION_VIEW_JOB) {
+            val jobId = intent.getLongExtra(EXTRA_JOB_ID, -1L)
+            if (jobId >= 0) previewJobId.value = jobId
+        }
     }
 
-    private suspend fun handleViewPdf(intent: Intent): Boolean {
+    private fun showMainUi() {
+        setContent {
+            val jobId by previewJobId.collectAsState()
+            Box(Modifier.safeDrawingPadding()) {
+                if (jobId != null) {
+                    PreviewScreen(
+                        context = this@PrintActivity,
+                        jobId = jobId!!,
+                        onClose = { previewJobId.value = null },
+                    )
+                } else {
+                    SettingsScreen(context = this@PrintActivity)
+                }
+            }
+        }
+        appCoroutineScope.launch {
+            PreviewSignal.newJob.collect { jobId ->
+                runOnUiThread { previewJobId.value = jobId }
+            }
+        }
+    }
+
+    private suspend fun handleSendPdf(intent: Intent): Long? {
+        val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        return if (uri != null) enqueuePdfUri(uri) else null
+    }
+
+    private suspend fun handleViewPdf(intent: Intent): Long? {
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val uri = intent.data ?: IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        val uri =
+            intent.data
+                ?: IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                ?: IntentCompat.getParcelableExtra(intent, PrintPdfReceiver.EXTRA_PDF_URI, Uri::class.java)
         if (uri == null) {
             throw Exception("No PDF file received.")
         }
@@ -388,12 +441,11 @@ class PrintActivity : ComponentActivity() {
 
     private suspend fun retryPendingPdfPrint() {
         val uri = pendingPdfUri ?: return
-        if (enqueuePdfUri(uri)) {
+        val jobId = enqueuePdfUri(uri)
+        if (jobId != null) {
             pendingPdfUri = null
-            runOnUiThread {
-                Toast.makeText(this@PrintActivity, "Print job queued", Toast.LENGTH_SHORT).show()
-                finish()
-            }
+            previewJobId.value = jobId
+            runOnUiThread { showMainUi() }
         }
     }
 
@@ -424,12 +476,68 @@ class PrintActivity : ComponentActivity() {
     }
 
     private fun isPrintIntentHtml(intent: Intent): Boolean {
+        if (isOdooTemplateIntent(intent)) return true
         if (!Intent.ACTION_VIEW.equals(intent.action)) return false
         if (intent.scheme == "print-intent") return true
         return intent.getStringExtra("content") != null
     }
 
+    private fun isOdooTemplateIntent(intent: Intent): Boolean {
+        if (intent.action == PrintPdfReceiver.ACTION_PRINT_HTML) return true
+        if (intent.action == PrintPdfReceiver.ACTION_PRINT &&
+            (
+                !intent.getStringExtra(PrintPdfReceiver.EXTRA_HTML).isNullOrBlank() ||
+                    !intent.getStringExtra("html").isNullOrBlank() ||
+                    !intent.getStringExtra("content").isNullOrBlank()
+            )
+        ) {
+            return true
+        }
+        if (intent.action == Intent.ACTION_SEND && intent.type == "text/html") return true
+        if (!intent.getStringExtra(PrintPdfReceiver.EXTRA_HTML).isNullOrBlank()) return true
+        if (intent.scheme == "print-intent") return true
+        return intent.getStringExtra("content") != null && Intent.ACTION_VIEW.equals(intent.action)
+    }
+
+    private fun handleOdooTemplate(intent: Intent) {
+        val rawHtml =
+            intent.getStringExtra(PrintPdfReceiver.EXTRA_HTML)
+                ?: intent.getStringExtra("html")
+                ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+        val content = intent.getStringExtra("content")
+        val pages =
+            when {
+                !rawHtml.isNullOrBlank() -> JSONArray().put(rawHtml)
+                !content.isNullOrBlank() ->
+                    try {
+                        JSONArray(decompress(Base64.decode(content, Base64.DEFAULT)))
+                    } catch (_: Exception) {
+                        JSONArray().put(content)
+                    }
+                else -> null
+            }
+        if (pages == null) {
+            Toast.makeText(this, "No HTML template provided for printing", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            runOrToast {
+                printHtml(pages)
+            }
+            finish()
+        }
+    }
+
     private fun isIncomingPdfIntent(intent: Intent): Boolean {
+        if (isOdooTemplateIntent(intent) && intent.action != PrintPdfReceiver.ACTION_PRINT_PDF) return false
+        if (intent.action == PrintPdfReceiver.ACTION_PRINT_PDF ||
+            intent.action == PrintPdfReceiver.ACTION_PRINT
+        ) {
+            return intent.data != null ||
+                intent.hasExtra(PrintPdfReceiver.EXTRA_PDF_URI) ||
+                intent.hasExtra(Intent.EXTRA_STREAM)
+        }
         if (!Intent.ACTION_VIEW.equals(intent.action)) return false
         if (isPrintIntentHtml(intent)) return false
         val uri = intent.data ?: return intent.type == "application/pdf"
@@ -440,21 +548,20 @@ class PrintActivity : ComponentActivity() {
         return path.endsWith(".pdf")
     }
 
-    private suspend fun enqueuePdfUri(uri: Uri): Boolean {
-        val printerId = resolveDefaultPrinterId() ?: return false
+    private suspend fun enqueuePdfUri(uri: Uri): Long? {
+        val printerId = resolveDefaultPrinterId() ?: return null
         val repository = PrintQueueRepository(this)
         val local = File(repository.jobsDirectory(), "intent_${System.currentTimeMillis()}.pdf")
         openPdfInputStream(this, uri)?.use { input ->
             local.outputStream().use { output -> input.copyTo(output) }
         } ?: throw Exception("Cannot read PDF")
-        repository.enqueue(
+        return repository.enqueue(
             sourcePath = local.absolutePath,
             printerId = printerId,
             sourceUri = uri.toString(),
             contentHash = repository.hashFile(local.absolutePath),
+            startState = com.farminos.print.queue.PrintJobState.PENDING_PREVIEW,
         )
-        PrintForegroundService.start(this)
-        return true
     }
 
     private suspend fun handleSendImage(intent: Intent) {
@@ -546,6 +653,23 @@ class PrintActivity : ComponentActivity() {
         unregisterReceiver(bluetoothBroadcastReceiver)
     }
 
+    fun requestStorageAccess() {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissionLauncher.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE))
+            }
+        }
+    }
+
+    fun requestDownloadsFolderAccess() {
+        requestStorageAccess()
+        downloadsTreeLauncher.launch(null)
+    }
+
     fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             requestPermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
@@ -571,6 +695,11 @@ class PrintActivity : ComponentActivity() {
     fun enableBluetooth() {
         val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
         activityResultLauncher.launch(intent)
+    }
+
+    companion object {
+        const val ACTION_VIEW_JOB = "com.farminos.print.action.VIEW_JOB"
+        const val EXTRA_JOB_ID = "jobId"
     }
 
     private class BluetoothBroadcastReceiver(
@@ -622,8 +751,8 @@ private fun renderHtml(
         .setConfigurator(Configurator())
         .setBitmapWidth(widthPixels)
         .setContent(WebViewContent.html(content))
-        .setScreenshotDelay(500)
-        .setMeasureDelay(300)
+        .setScreenshotDelay(120)
+        .setMeasureDelay(80)
         .build()
         .bitmap
 

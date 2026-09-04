@@ -35,6 +35,11 @@ class BluetoothConnectionManager(
         return connectEscPos(settings)
     }
 
+    fun reconnectEscPos(settings: PrinterSettings): BluetoothConnection {
+        invalidateEscPos(settings.address)
+        return connectEscPos(settings)
+    }
+
     fun getCpclConnection(settings: PrinterSettings): BluetoothPort {
         require(settings.`interface` == Interface.BLUETOOTH) { "Not a Bluetooth printer" }
         val address = settings.address
@@ -69,7 +74,9 @@ class BluetoothConnectionManager(
                 val device = bluetoothManager.adapter.getRemoteDevice(address)
                 val connection = BluetoothConnection(device)
                 connection.connect()
-                escPosSockets[address] = connection
+                if (settings.keepAlive) {
+                    escPosSockets[address] = connection
+                }
                 PrintLogger.info(PrintLogger.TAG_BT, "Connected", "address" to address)
                 return connection
             } catch (exception: Exception) {

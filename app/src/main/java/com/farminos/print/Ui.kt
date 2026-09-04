@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -29,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -40,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat.startActivity
@@ -548,6 +551,7 @@ fun SettingsScreen(context: PrintActivity) {
     val settings: Settings by context.settingsDataStore.data.collectAsState(Settings.getDefaultInstance())
     val bluetoothAllowed by context.bluetoothAllowed.collectAsState()
     val bluetoothEnabled by context.bluetoothEnabled.collectAsState()
+    var showPrivacyPolicy by remember { mutableStateOf(false) }
 
     OpenESCPOSPrintServiceTheme {
         Surface(
@@ -571,14 +575,17 @@ fun SettingsScreen(context: PrintActivity) {
                             .padding(10.dp),
                 )
                 LabelledSwitch(
-                    label = "Auto-print downloaded PDFs",
+                    label = "Detect Odoo / Downloads PDFs and open preview",
                     checked = settings.autoPrintEnabled,
                     onCheckedChange = { enabled ->
                         context.updateGlobalSetting { it.setAutoPrintEnabled(enabled) }
+                        if (enabled) {
+                            context.requestStorageAccess()
+                        }
                     },
                 )
                 LabelledTextField(
-                    label = "Watch filename pattern (regex)",
+                    label = "Watch filename pattern (regex, empty = all PDFs)",
                     value = settings.watchFilenamePattern,
                     transform = { value -> value },
                     onValueChange = { pattern ->
@@ -586,6 +593,18 @@ fun SettingsScreen(context: PrintActivity) {
                     },
                     keyboardType = KeyboardType.Text,
                 )
+                Button(
+                    onClick = { context.requestDownloadsFolderAccess() },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (settings.downloadsTreeUri.isBlank()) {
+                            "Allow access to Downloads (Odoo PDFs)"
+                        } else {
+                            "Downloads folder access granted"
+                        },
+                    )
+                }
                 Button(
                     onClick = { context.requestBatteryOptimizationExemption() },
                     modifier = Modifier.fillMaxWidth(),
@@ -674,7 +693,33 @@ fun SettingsScreen(context: PrintActivity) {
                 ) {
                     Text(text = "Add a network printer")
                 }
+                JobHistorySection(
+                    context = context,
+                    onOpenJob = { jobId -> context.previewJobId.value = jobId },
+                )
+                TextButton(
+                    onClick = { showPrivacyPolicy = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(text = stringResource(R.string.privacy_policy))
+                }
             }
+        }
+        if (showPrivacyPolicy) {
+            AlertDialog(
+                onDismissRequest = { showPrivacyPolicy = false },
+                title = { Text(stringResource(R.string.privacy_policy)) },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        Text(stringResource(R.string.privacy_policy_text))
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showPrivacyPolicy = false }) {
+                        Text(stringResource(R.string.privacy_policy_close))
+                    }
+                },
+            )
         }
     }
 }
@@ -693,13 +738,14 @@ val DEFAULT_PRINTER_SETTINGS: PrinterSettings =
         .setMarginBottom(0.0F)
         .setCut(false)
         .setSkipWhiteLinesAtPageEnd(true)
-        .setSpeedLimit(2.0F)
+        .setSpeedLimit(0.0F)
         .setCutDelay(0.0F)
         .setDitherMode(DitherMode.THRESHOLD)
-        .setChunkSize(128)
+        .setChunkSize(192)
         .setConnectTimeoutMs(10000)
         .setRetryCount(3)
         .setAutoReconnect(true)
+        .setKeepAlive(true)
         .setPrintDensity(0)
         .setPaperWidthMm(58)
         .setScalingMode(ScalingMode.FIT_WIDTH)

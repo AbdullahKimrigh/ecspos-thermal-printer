@@ -11,11 +11,14 @@ app/release
 .cxx
 local.properties
 key.properties
+keystore-credentials.txt
 *.jks
 *.keystore
+*.keystore.bak
 *.apk
 *.idsig
 .kotlin/
 debug_render_output/
+dummy_prints_out/
 /file.xml
 /Simplified Invoice*.pdf

@@ -1,0 +1,50 @@
+Google Play — unique store listing for Thermal Printer (com.amk.ecspos)
+Do not reuse the old “3rd party / socket protocol” text.
+
+App name (max 30)
+Thermal Printer
+
+Short description (max 80) — 72 characters
+Print Odoo invoices to ESC/POS thermal printers over Bluetooth or Wi-Fi.
+
+Full description (paste as-is)
+Thermal Printer is a local print companion for shops, kitchens, and delivery teams using ESC/POS or Citizen thermal printers.
+
+Print Odoo invoices, receipts, and labels from your Android phone without a desktop, IoT box, or vendor cloud. PDFs stay on the device. The app converts each page to thermal width (58 mm or 80 mm) and sends ESC/POS commands over Bluetooth or a local network printer.
+
+What you can do
+• Pair Bluetooth receipt printers such as Epson TM-P20II and similar ESC/POS models
+• Add Wi-Fi / LAN printers by IP and port
+• Auto-print PDFs that Odoo Mobile saves to Downloads
+• Share a PDF or HTML report from Odoo (or any app) to Thermal Printer
+• Use Android Print preview and select Thermal Printer
+• Keep a background print queue so jobs continue after you leave the screen
+
+Paper and quality
+• 58 mm and 80 mm roll presets
+• Crops empty PDF margins so A4 Odoo invoices fill the roll
+• High-contrast raster for readable text on thermal paper
+
+Privacy
+No account. No ads. No analytics SDK. Printer addresses and print files are stored only on this phone.
+
+Setup
+1. Pair your printer in Android Bluetooth settings
+2. Open Thermal Printer, enable the device, and set it as default
+3. Turn on auto-print and grant Downloads access if you print from Odoo Mobile
+4. Disable battery optimization so background printing can finish
+
+Thermal Printer is built for on-device ESC/POS printing. It is not a generic document cloud printer and does not route your invoices through a third-party server.
+
+Graphic files in this folder
+• app-icon-512.png — 512 x 512 (App icon)
+• feature-graphic-1024x500.png — 1024 x 500 (Feature graphic)
+• phone-screenshot-1.png to phone-screenshot-4.png — 1080 x 1920 (Phone screenshots)
+
+Also take 2 real screenshots on your phone of the actual app (printer list + auto-print screen) and upload those first if Play asks for a closer match to the live UI.
+
+Category
+Tools (or Productivity)
+
+Tags
+thermal printer, ESC/POS, Odoo, receipt, Bluetooth printer, invoice

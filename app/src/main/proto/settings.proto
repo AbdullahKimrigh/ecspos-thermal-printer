@@ -59,4 +59,5 @@ message Settings {
   bool auto_print_enabled = 3;
   string watch_filename_pattern = 4;
   int64 last_watched_download_id = 5;
+  string downloads_tree_uri = 6;
 }

@@ -8,14 +8,15 @@ import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import com.farminos.print.Driver
+import com.farminos.print.DitherMode
 import com.farminos.print.PrinterSettings
 import com.farminos.print.ScalingMode
 import com.farminos.print.addMargins
 import com.farminos.print.bitmapCropWhiteEnd
 import com.farminos.print.cmToDots
-import com.farminos.print.convertTransparentToWhite
 import com.farminos.print.logging.PrintLogger
 import kotlin.math.ceil
+import kotlin.math.max
 
 data class RenderMetrics(
     val dpi: Int,
@@ -38,17 +39,9 @@ object PdfRendererPipeline {
 
         PdfRenderer(document).use { renderer ->
             for (i in 0 until renderer.pageCount) {
-                renderer.openPage(i).use { page ->
-                    val bitmap = renderPage(page, settings, printableWidthPx, dpi)
-                    val output =
-                        if (settings.skipWhiteLinesAtPageEnd) {
-                            bitmapCropWhiteEnd(bitmap)
-                        } else {
-                            bitmap
-                        }
-                    bitmaps.add(output)
-                    heights.add(output.height)
-                }
+                val bitmap = renderIndexedPage(renderer, i, settings)
+                bitmaps.add(bitmap)
+                heights.add(bitmap.height)
             }
             val metrics =
                 RenderMetrics(
@@ -72,63 +65,77 @@ object PdfRendererPipeline {
 
     fun computePrintableWidthPx(
         settings: PrinterSettings,
-        dpi: Int,
-    ): Int {
-        val marginLeftPx = cmToDots(settings.marginLeft, dpi)
-        val marginRightPx = cmToDots(settings.marginRight, dpi)
-        val totalWidthPx = cmToDots(settings.width, dpi)
-        return (totalWidthPx - marginLeftPx - marginRightPx).coerceAtLeast(1)
+        dpi: Int = settings.dpi,
+    ): Int = PaperPresets.printableWidthPx(settings)
+
+    fun renderIndexedPage(
+        renderer: PdfRenderer,
+        pageIndex: Int,
+        settings: PrinterSettings,
+    ): Bitmap {
+        renderer.openPage(pageIndex).use { page ->
+            return rasterizePage(page, settings)
+        }
     }
 
-    private fun renderPage(
+    private fun rasterizePage(
         page: PdfRenderer.Page,
         settings: PrinterSettings,
-        printableWidthPx: Int,
-        dpi: Int,
     ): Bitmap {
-        val ratio = printableWidthPx.toFloat() / page.width.toFloat()
-        val contentHeightPx = ceil(page.height * ratio).toInt().coerceAtLeast(1)
+        val dpi = settings.dpi.coerceAtLeast(1)
+        val printableWidthPx = computePrintableWidthPx(settings, dpi)
+        val superWidth = (printableWidthPx * 2).coerceIn(printableWidthPx, 1024)
+        val ratio = superWidth.toFloat() / page.width.toFloat()
+        val superHeight = ceil(page.height * ratio).toInt().coerceAtLeast(1)
+        val safeHeight = max(1, superHeight.coerceAtMost(16_000_000 / superWidth))
+
+        val supersampled =
+            Bitmap.createBitmap(superWidth, safeHeight, Bitmap.Config.ARGB_8888).also {
+                it.eraseColor(Color.WHITE)
+            }
+        val transform = Matrix().apply { postScale(ratio, ratio) }
+        page.render(supersampled, null, transform, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+        var prepared = ThermalPdfConverter.cropContent(supersampled)
+        prepared = ThermalPdfConverter.scaleToWidth(prepared, printableWidthPx)
+        if (settings.ditherMode != DitherMode.DITHER) {
+            prepared = ThermalPdfConverter.binarizeForThreshold(prepared)
+        }
+        if (settings.skipWhiteLinesAtPageEnd) {
+            val cropped = bitmapCropWhiteEnd(prepared)
+            if (cropped !== prepared) prepared.recycle()
+            prepared = cropped
+        }
+
+        val finalHeight =
+            if (settings.driver == Driver.CPCL) {
+                val maxHeightPx =
+                    cmToDots(settings.height, dpi) -
+                        cmToDots(settings.marginTop, dpi) -
+                        cmToDots(settings.marginBottom, dpi)
+                prepared.height.coerceAtMost(maxHeightPx.coerceAtLeast(1))
+            } else {
+                prepared.height
+            }
+        if (finalHeight < prepared.height) {
+            val clipped = Bitmap.createBitmap(prepared, 0, 0, prepared.width, finalHeight)
+            if (clipped !== prepared) prepared.recycle()
+            prepared = clipped
+        }
+
         val marginLeftPx = cmToDots(settings.marginLeft, dpi)
         val marginTopPx = cmToDots(settings.marginTop, dpi)
         val marginRightPx = cmToDots(settings.marginRight, dpi)
         val marginBottomPx = cmToDots(settings.marginBottom, dpi)
-
-        val contentBitmap =
-            Bitmap.createBitmap(printableWidthPx, contentHeightPx, Bitmap.Config.ARGB_8888).also {
-                convertTransparentToWhite(it)
-            }
-        val transform = Matrix().apply { postScale(ratio, ratio) }
-        page.render(contentBitmap, null, transform, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-
-        val finalHeight =
-            if (settings.driver == Driver.CPCL) {
-                val maxHeightPx = cmToDots(settings.height, dpi) - marginTopPx - marginBottomPx
-                contentHeightPx.coerceAtMost(maxHeightPx.coerceAtLeast(1))
+        prepared =
+            if (marginLeftPx == 0 && marginTopPx == 0 && marginRightPx == 0 && marginBottomPx == 0) {
+                prepared
             } else {
-                contentHeightPx
-            }
-
-        val cropped =
-            if (finalHeight < contentHeightPx) {
-                Bitmap.createBitmap(contentBitmap, 0, 0, printableWidthPx, finalHeight).also {
-                    if (it !== contentBitmap) contentBitmap.recycle()
+                addMargins(prepared, marginLeftPx, marginTopPx, marginRightPx, marginBottomPx).also {
+                    if (it !== prepared) prepared.recycle()
                 }
-            } else {
-                contentBitmap
             }
-
-        return if (
-            marginLeftPx == 0 &&
-            marginTopPx == 0 &&
-            marginRightPx == 0 &&
-            marginBottomPx == 0
-        ) {
-            cropped
-        } else {
-            addMargins(cropped, marginLeftPx, marginTopPx, marginRightPx, marginBottomPx).also {
-                if (it !== cropped) cropped.recycle()
-            }
-        }
+        return centerBitmapOnPaper(ThermalPdfConverter.padWidthToByte(prepared), settings)
     }
 
     fun centerBitmapOnPaper(
@@ -136,8 +143,7 @@ object PdfRendererPipeline {
         settings: PrinterSettings,
     ): Bitmap {
         if (settings.scalingMode != ScalingMode.FIT_PRINTABLE) return bitmap
-        val dpi = settings.dpi.coerceAtLeast(1)
-        val paperWidthPx = cmToDots(settings.width, dpi)
+        val paperWidthPx = computePrintableWidthPx(settings)
         if (bitmap.width >= paperWidthPx) return bitmap
         val result =
             Bitmap.createBitmap(paperWidthPx, bitmap.height, Bitmap.Config.ARGB_8888).also {
@@ -146,6 +152,6 @@ object PdfRendererPipeline {
         val left = (paperWidthPx - bitmap.width) / 2
         Canvas(result).drawBitmap(bitmap, left.toFloat(), 0f, Paint())
         if (result !== bitmap) bitmap.recycle()
-        return result
+        return ThermalPdfConverter.padWidthToByte(result)
     }
 }
