@@ -38,6 +38,10 @@ Setup
 
 Thermal Printer is built for on-device ESC/POS printing. It is not a generic document cloud printer and does not route your invoices through a third-party server.
 
+Open source
+Thermal Printer is free software under the GNU GPL v3, based on open-escpos-print-service by FarmInOS.
+Source code: https://github.com/AbdullahKimrigh/ecspos-thermal-printer
+
 Graphic files in this folder
 • app-icon-512.png — 512 x 512 (App icon)
 • feature-graphic-1024x500.png — 1024 x 500 (Feature graphic)

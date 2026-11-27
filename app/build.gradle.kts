@@ -47,7 +47,7 @@ android {
 
     defaultConfig {
         applicationId = "com.amk.ecspos"
-        minSdk = 23
+        minSdk = 24
         targetSdk = 36
         versionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 4
         versionName = (findProperty("versionName") as String?) ?: "1.3.0"
