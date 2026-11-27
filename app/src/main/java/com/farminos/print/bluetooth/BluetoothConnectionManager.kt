@@ -1,6 +1,8 @@
 package com.farminos.print.bluetooth
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothSocket
 import android.content.Context
 import androidx.core.content.ContextCompat
 import com.citizen.port.android.BluetoothPort
@@ -10,6 +12,7 @@ import com.farminos.print.PrinterSettings
 import com.farminos.print.logging.PrintLogger
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 class BluetoothConnectionManager(
@@ -17,6 +20,7 @@ class BluetoothConnectionManager(
 ) {
     private val escPosSockets = ConcurrentHashMap<String, BluetoothConnection>()
     private val cpclSockets = ConcurrentHashMap<String, BluetoothPort>()
+    private val rawSockets = ConcurrentHashMap<String, BluetoothSocket>()
     private val printerLocks = ConcurrentHashMap<String, Mutex>()
 
     fun lockForPrinter(address: String): Mutex = printerLocks.getOrPut(address) { Mutex() }
@@ -135,6 +139,75 @@ class BluetoothConnectionManager(
         throw lastError ?: IllegalStateException("Could not connect to printer $address")
     }
 
+    /** Raw RFCOMM (Serial Port Profile) socket, used by the ZPL / TSPL / EPL / Star drivers. */
+    fun getRawConnection(settings: PrinterSettings): BluetoothSocket {
+        require(settings.`interface` == Interface.BLUETOOTH) { "Not a Bluetooth printer" }
+        val address = settings.address
+        val existing = if (settings.keepAlive) rawSockets[address] else null
+        if (existing != null && existing.isConnected) {
+            PrintLogger.debug(PrintLogger.TAG_BT, "Reusing raw connection", "address" to address)
+            return existing
+        }
+        if (existing != null) invalidateRaw(address)
+        return connectRaw(settings)
+    }
+
+    @SuppressLint("MissingPermission") // BLUETOOTH_CONNECT is requested by PrintActivity before printers are listed
+    private fun connectRaw(settings: PrinterSettings): BluetoothSocket {
+        val address = settings.address
+        val retries = settings.retryCount.coerceAtLeast(1)
+        var lastError: Exception? = null
+        repeat(retries) { attempt ->
+            var socket: BluetoothSocket? = null
+            try {
+                PrintLogger.info(
+                    PrintLogger.TAG_BT,
+                    "Connecting raw SPP printer",
+                    "address" to address,
+                    "attempt" to attempt + 1,
+                )
+                val bluetoothManager =
+                    ContextCompat.getSystemService(context, BluetoothManager::class.java)
+                        ?: throw IllegalStateException("BluetoothManager unavailable")
+                val adapter = bluetoothManager.adapter
+                runCatching { adapter.cancelDiscovery() }
+                val device = adapter.getRemoteDevice(address)
+                // Some cheap label printers only accept insecure RFCOMM; try secure first.
+                socket =
+                    if (attempt % 2 == 0) {
+                        device.createRfcommSocketToServiceRecord(SPP_UUID)
+                    } else {
+                        device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+                    }
+                socket.connect()
+                rawSockets[address] = socket
+                PrintLogger.info(PrintLogger.TAG_BT, "Connected", "address" to address)
+                return socket
+            } catch (exception: Exception) {
+                lastError = exception
+                runCatching { socket?.close() }
+                PrintLogger.warn(
+                    PrintLogger.TAG_BT,
+                    "Raw connection attempt failed",
+                    exception,
+                    "address" to address,
+                    "attempt" to attempt + 1,
+                )
+                Thread.sleep(500L * (attempt + 1))
+            }
+        }
+        throw lastError ?: IllegalStateException("Could not connect to printer $address")
+    }
+
+    fun invalidateRaw(address: String) {
+        rawSockets.remove(address)?.let { socket ->
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun healthCheckEscPos(connection: BluetoothConnection): Boolean = connection.isConnected
 
     fun invalidateEscPos(address: String) {
@@ -158,6 +231,12 @@ class BluetoothConnectionManager(
     fun invalidateAll() {
         escPosSockets.keys.toList().forEach { invalidateEscPos(it) }
         cpclSockets.keys.toList().forEach { invalidateCpcl(it) }
+        rawSockets.keys.toList().forEach { invalidateRaw(it) }
+    }
+
+    companion object {
+        /** Standard Serial Port Profile UUID used by Bluetooth printers. */
+        val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     }
 
     suspend fun <T> withPrinterLock(

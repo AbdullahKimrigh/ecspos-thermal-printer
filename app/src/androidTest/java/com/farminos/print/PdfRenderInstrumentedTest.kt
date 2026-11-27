@@ -22,6 +22,16 @@ class PdfRenderInstrumentedTest {
         renderInvoice("invoice_80mm.pdf", 80)
     }
 
+    @Test
+    fun renderOdooSimplifiedInvoice80mm() {
+        renderInvoice("Simplified Invoice (8mm) (15).pdf", 80)
+    }
+
+    @Test
+    fun renderOdooSimplifiedInvoice58mm() {
+        renderInvoice("Simplified Invoice (5mm) (1).pdf", 58)
+    }
+
     private fun renderInvoice(
         assetName: String,
         paperWidthMm: Int,
@@ -48,12 +58,16 @@ class PdfRenderInstrumentedTest {
             val page = bitmaps.first()
             val printableWidth = PdfRendererPipeline.computePrintableWidthPx(settings, settings.dpi)
             assertTrue("Expected width $printableWidth got ${page.width}", page.width == printableWidth)
+            val pixels = IntArray(page.width * page.height)
+            page.getPixels(pixels, 0, page.width, 0, 0, page.width, page.height)
+            val grey = pixels.count { it != android.graphics.Color.BLACK && it != android.graphics.Color.WHITE }
+            assertTrue("Output must be pure black/white, found $grey grey pixels", grey == 0)
             val lastLine = bitmapLastNonWhiteLine(page)
             assertTrue("Rendered page appears blank", lastLine > 10)
             assertTrue("Page height too small — possible clipping", page.height > lastLine)
 
             val outputDir = File(targetContext.getExternalFilesDir(null), "render_test_output").apply { mkdirs() }
-            val png = File(outputDir, "${paperWidthMm}mm_render.png")
+            val png = File(outputDir, "${assetName.substringBefore('.').replace(' ', '_')}_${paperWidthMm}mm_render.png")
             FileOutputStream(png).use { stream ->
                 page.compress(Bitmap.CompressFormat.PNG, 100, stream)
             }
@@ -71,7 +85,7 @@ class PdfRenderInstrumentedTest {
                   "outputPng": "${png.absolutePath}"
                 }
                 """.trimIndent()
-            File(outputDir, "${paperWidthMm}mm_report.json").writeText(report)
+            File(outputDir, "${assetName.substringBefore('.').replace(' ', '_')}_${paperWidthMm}mm_report.json").writeText(report)
             recycleBitmaps(*bitmaps.toTypedArray())
         }
         assertTrue(System.currentTimeMillis() - start < 60_000)

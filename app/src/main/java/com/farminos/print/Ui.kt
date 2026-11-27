@@ -324,6 +324,10 @@ fun PrinterCard(
                         arrayOf(
                             Option(value = Driver.ESC_POS_VALUE, label = "ESC / POS"),
                             Option(value = Driver.CPCL_VALUE, label = "Citizen CPCL"),
+                            Option(value = Driver.ZPL_VALUE, label = "ZPL (Zebra)"),
+                            Option(value = Driver.TSPL_VALUE, label = "TSPL (TSC / Xprinter)"),
+                            Option(value = Driver.EPL_VALUE, label = "EPL2 (Eltron / Zebra)"),
+                            Option(value = Driver.STAR_VALUE, label = "Star (StarPRNT)"),
                         ),
                     selectedValue = settings.driverValue,
                     onSelect = { value ->
@@ -332,6 +336,35 @@ fun PrinterCard(
                         }
                     },
                 )
+                if (settings.driver == Driver.ZPL || settings.driver == Driver.TSPL || settings.driver == Driver.EPL) {
+                    LabelledTextField(
+                        label = "Label gap (mm, 0 = continuous)",
+                        value = settings.labelGapMm.toString(),
+                        transform = { value -> value.toFloatOrNull()?.takeIf { it >= 0f } },
+                        onValueChange = { gap ->
+                            context.updatePrinterSetting(uuid = uuid) {
+                                it.setLabelGapMm(gap)
+                            }
+                        },
+                    )
+                    LabelledTextField(
+                        label =
+                            if (settings.driver ==
+                                Driver.ZPL
+                            ) {
+                                "Darkness (1-30, 0 = printer default)"
+                            } else {
+                                "Darkness (1-15, 0 = printer default)"
+                            },
+                        value = settings.printDensity.toString(),
+                        transform = { value -> value.toIntOrNull()?.takeIf { it in 0..30 } },
+                        onValueChange = { density ->
+                            context.updatePrinterSetting(uuid = uuid) {
+                                it.setPrintDensity(density)
+                            }
+                        },
+                    )
+                }
                 LabelledTextField(
                     label = "DPI",
                     value = settings.dpi.toString(),
@@ -483,8 +516,8 @@ fun PrinterCard(
                     label = "Image mode",
                     options =
                         arrayOf(
-                            Option(value = DitherMode.DITHER_VALUE, label = "Dither"),
-                            Option(value = DitherMode.THRESHOLD_VALUE, label = "Threshold (crisp text)"),
+                            Option(value = DitherMode.THRESHOLD_VALUE, label = "Sharp text (invoices, receipts, labels)"),
+                            Option(value = DitherMode.DITHER_VALUE, label = "Photos / logos (dither)"),
                         ),
                     selectedValue = settings.ditherModeValue,
                     onSelect = { value ->
@@ -611,6 +644,7 @@ fun SettingsScreen(context: PrintActivity) {
                 ) {
                     Text("Disable battery optimization")
                 }
+                ApiSettingsSection(context = context, settings = settings)
                 Text(
                     "Bluetooth printers",
                     style = MaterialTheme.typography.headlineMedium,

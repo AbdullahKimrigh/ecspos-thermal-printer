@@ -7,6 +7,10 @@ enum Driver {
   ESC_POS = 0;
   CPCL = 1;
   DUMMY = 2;
+  ZPL = 3;   // Zebra
+  TSPL = 4;  // TSC / Xprinter label printers
+  EPL = 5;   // Eltron / Zebra EPL2
+  STAR = 6;  // Star Micronics StarPRNT raster
 }
 
 enum Interface {
@@ -50,6 +54,7 @@ message PrinterSettings {
   int32 print_density = 23;
   int32 paper_width_mm = 24;
   ScalingMode scaling_mode = 25;
+  float label_gap_mm = 26; // label languages only; 0 = continuous media
 }
 
 message Settings {
@@ -60,4 +65,10 @@ message Settings {
   string watch_filename_pattern = 4;
   int64 last_watched_download_id = 5;
   string downloads_tree_uri = 6;
+  // Direct Print local HTTP API (ERP -> app)
+  bool api_enabled = 7;
+  int32 api_port = 8; // 0 = default (8089)
+  string api_token = 9;
+  bool api_allow_lan = 10;
+  repeated string api_allowed_origins = 11; // empty = any origin with a valid token
 }

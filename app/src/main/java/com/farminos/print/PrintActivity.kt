@@ -13,6 +13,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.util.Base64
 import android.webkit.WebView
 import android.widget.Toast
@@ -27,13 +28,19 @@ import androidx.compose.ui.Modifier
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
-import com.farminos.print.receiver.PrintPdfReceiver
+import androidx.core.net.toUri
 import androidx.datastore.core.CorruptionException
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.Serializer
 import androidx.datastore.dataStore
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.lifecycleScope
+import com.farminos.print.OpenESCPOSPrintService
+import com.farminos.print.debug.DebugPrinterSetup
+import com.farminos.print.queue.PrintQueueRepository
+import com.farminos.print.receiver.PrintPdfReceiver
+import com.farminos.print.render.PaperPresets
+import com.farminos.print.service.PrintForegroundService
 import com.google.protobuf.InvalidProtocolBufferException
 import com.izettle.html2bitmap.Html2Bitmap
 import com.izettle.html2bitmap.Html2BitmapConfigurator
@@ -45,19 +52,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import com.farminos.print.render.PaperPresets
-import com.farminos.print.service.PrintForegroundService
-import com.farminos.print.debug.DebugPrinterSetup
-import com.farminos.print.queue.PrintQueueRepository
-import com.farminos.print.OpenESCPOSPrintService
-import android.os.PowerManager
-import android.provider.Settings as AndroidSettings
-import androidx.core.net.toUri
 import org.json.JSONArray
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import android.provider.Settings as AndroidSettings
 
 object SettingsSerializer : Serializer<Settings> {
     override val defaultValue: Settings = Settings.getDefaultInstance()
@@ -109,6 +109,7 @@ class PrintActivity : ComponentActivity() {
             runOnUiThread { onDone() }
         }
     }
+
     private val activityResultLauncher =
         registerForActivityResult(
             ActivityResultContracts.StartActivityForResult(),
@@ -205,7 +206,7 @@ class PrintActivity : ComponentActivity() {
     private fun maybeStartBackgroundService() {
         appCoroutineScope.launch {
             val settings: com.farminos.print.Settings = settingsDataStore.data.first()
-            if (settings.autoPrintEnabled && settings.defaultPrinter.isNotBlank()) {
+            if ((settings.autoPrintEnabled && settings.defaultPrinter.isNotBlank()) || settings.apiEnabled) {
                 PrintForegroundService.start(this@PrintActivity)
             }
         }
@@ -221,6 +222,7 @@ class PrintActivity : ComponentActivity() {
             startActivity(intent)
         }
     }
+
     fun printTestPage(uuid: String) {
         val pages = JSONArray()
         pages.put("<html><body><div style=\"font-size: 70vw; margin: 0 auto\">\uD83D\uDDA8️</div></body></html>")
@@ -262,7 +264,8 @@ class PrintActivity : ComponentActivity() {
                     // may become the default automatically; other paired devices (headsets,
                     // phones, etc.) still show up in the list so the user can pick one manually
                     // if it turns out to be a printer that misreports its Bluetooth class.
-                    val looksLikePrinter = it.bluetoothClass.deviceClass == 1664 || PaperPresets.isEpsonMobile(it.name) || it.name.startsWith("CMP_")
+                    val looksLikePrinter =
+                        it.bluetoothClass.deviceClass == 1664 || PaperPresets.isEpsonMobile(it.name) || it.name.startsWith("CMP_")
                     this@PrintActivity.settingsDataStore.updateData { currentSettings ->
                         val settingsBuilder = currentSettings.toBuilder()
                         if (!currentSettings.printersMap.contains(it.address)) {
@@ -293,6 +296,76 @@ class PrintActivity : ComponentActivity() {
                     }
                 }
         }
+    }
+
+    fun setDirectPrintApiEnabled(enabled: Boolean) {
+        appCoroutineScope.launch {
+            if (enabled) {
+                com.farminos.print.api.LocalPrintServer
+                    .ensureToken(this@PrintActivity)
+            }
+            settingsDataStore.updateData { it.toBuilder().setApiEnabled(enabled).build() }
+            maybeStartBackgroundService()
+        }
+    }
+
+    fun regenerateDirectPrintToken() {
+        appCoroutineScope.launch {
+            settingsDataStore.updateData {
+                it
+                    .toBuilder()
+                    .setApiToken(
+                        com.farminos.print.api.AndroidPrintBackend
+                            .generateToken(),
+                    ).build()
+            }
+            showToast("New token created — update it in Odoo / your ERP")
+        }
+    }
+
+    fun copyToClipboard(
+        label: String,
+        text: String,
+    ) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText(label, text))
+        showToast("$label copied")
+    }
+
+    /** Calls this app's own /status endpoint, the same way the ERP would. */
+    fun testDirectPrintApi() {
+        appCoroutineScope.launch {
+            val settings = settingsDataStore.data.first()
+            val port =
+                com.farminos.print.api.AndroidPrintBackend
+                    .effectivePort(settings.apiPort)
+            val message =
+                try {
+                    val connection =
+                        java.net.URL("http://127.0.0.1:$port/printers").openConnection() as java.net.HttpURLConnection
+                    connection.connectTimeout = 3000
+                    connection.readTimeout = 3000
+                    connection.setRequestProperty("X-Print-Token", settings.apiToken)
+                    val code = connection.responseCode
+                    connection.disconnect()
+                    when (code) {
+                        200 ->
+                            if (settings.defaultPrinter.isBlank()) {
+                                "API is running, but no default printer is selected"
+                            } else {
+                                "API is running on port $port"
+                            }
+                        else -> "API answered HTTP $code"
+                    }
+                } catch (exception: Exception) {
+                    "API not reachable on port $port: ${exception.message}"
+                }
+            showToast(message)
+        }
+    }
+
+    private fun showToast(message: String) {
+        runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
     }
 
     private suspend fun runOrToast(block: suspend () -> Unit) {
@@ -333,12 +406,13 @@ class PrintActivity : ComponentActivity() {
             }
             isIncomingPdfIntent(intent) -> {
                 lifecycleScope.launch(Dispatchers.IO) {
-                    val jobId = runCatching { handleViewPdf(intent) }.getOrElse { exception ->
-                        runOnUiThread {
-                            Toast.makeText(this@PrintActivity, exception.message ?: "Print failed", Toast.LENGTH_LONG).show()
+                    val jobId =
+                        runCatching { handleViewPdf(intent) }.getOrElse { exception ->
+                            runOnUiThread {
+                                Toast.makeText(this@PrintActivity, exception.message ?: "Print failed", Toast.LENGTH_LONG).show()
+                            }
+                            null
                         }
-                        null
-                    }
                     if (jobId != null) {
                         previewJobId.value = jobId
                         runOnUiThread { showMainUi() }
@@ -432,11 +506,12 @@ class PrintActivity : ComponentActivity() {
                 SettingsScreen(context = this@PrintActivity)
             }
         }
-        Toast.makeText(
-            this,
-            "Pair your printer in Bluetooth settings, then enable it and set as default below. The PDF will print automatically.",
-            Toast.LENGTH_LONG,
-        ).show()
+        Toast
+            .makeText(
+                this,
+                "Pair your printer in Bluetooth settings, then enable it and set as default below. The PDF will print automatically.",
+                Toast.LENGTH_LONG,
+            ).show()
     }
 
     private suspend fun retryPendingPdfPrint() {
@@ -457,18 +532,27 @@ class PrintActivity : ComponentActivity() {
             val printer = settings.printersMap[currentDefault]
             if (printer != null && printer.enabled) return currentDefault
         }
-        val firstEnabled = settings.printersMap.entries.firstOrNull { it.value.enabled }?.key
+        val firstEnabled =
+            settings.printersMap.entries
+                .firstOrNull { it.value.enabled }
+                ?.key
         if (firstEnabled != null) {
             settingsDataStore.updateData { it.toBuilder().setDefaultPrinter(firstEnabled).build() }
             return firstEnabled
         }
-        val firstAny = settings.printersMap.entries.firstOrNull()?.key ?: return null
+        val firstAny =
+            settings.printersMap.entries
+                .firstOrNull()
+                ?.key ?: return null
         settingsDataStore.updateData { current ->
             val builder = current.toBuilder()
             builder.setDefaultPrinter(firstAny)
             builder.putPrinters(
                 firstAny,
-                current.printersMap[firstAny]!!.toBuilder().setEnabled(true).build(),
+                current.printersMap[firstAny]!!
+                    .toBuilder()
+                    .setEnabled(true)
+                    .build(),
             )
             builder.build()
         }

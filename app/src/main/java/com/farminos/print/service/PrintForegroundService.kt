@@ -13,6 +13,8 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.farminos.print.PrintActivity
 import com.farminos.print.R
+import com.farminos.print.api.AndroidPrintBackend
+import com.farminos.print.api.LocalPrintServer
 import com.farminos.print.bluetooth.BluetoothConnectionManager
 import com.farminos.print.logging.PrintLogger
 import com.farminos.print.queue.PrintQueueProcessor
@@ -38,15 +40,27 @@ class PrintForegroundService : Service() {
     private lateinit var processor: PrintQueueProcessor
     private lateinit var connectionManager: BluetoothConnectionManager
     private var pdfWatcher: PdfDownloadWatcher? = null
+    private var apiServer: LocalPrintServer? = null
 
     override fun onCreate() {
         super.onCreate()
         repository = PrintQueueRepository(this)
         connectionManager = BluetoothConnectionManager(this)
-        processor = PrintQueueProcessor(this, repository, connectionManager) { text ->
-            updateNotification(text)
-        }
+        processor =
+            PrintQueueProcessor(this, repository, connectionManager) { text ->
+                updateNotification(text)
+            }
         createNotificationChannel()
+        apiServer =
+            LocalPrintServer(
+                context = this,
+                scope = serviceScope,
+                backend =
+                    AndroidPrintBackend(this, repository) { jobId, preview ->
+                        if (preview) notifyPreviewReady(jobId) else ensureRunning()
+                    },
+                onStatus = { text -> updateNotification(text) },
+            ).also { it.start() }
         PrintLogger.info(PrintLogger.TAG_SERVICE, "Foreground service created")
     }
 
@@ -71,6 +85,7 @@ class PrintForegroundService : Service() {
 
     override fun onDestroy() {
         pdfWatcher?.stop()
+        apiServer?.stop()
         drainJob?.cancel()
         serviceScope.cancel()
         connectionManager.invalidateAll()
@@ -132,7 +147,8 @@ class PrintForegroundService : Service() {
     }
 
     private fun notifyPreviewReady(jobId: Long) {
-        com.farminos.print.PreviewSignal.newJob.tryEmit(jobId)
+        com.farminos.print.PreviewSignal.newJob
+            .tryEmit(jobId)
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(previewNotificationId(jobId), buildPreviewNotification(jobId))
     }
@@ -170,7 +186,8 @@ class PrintForegroundService : Service() {
         updateNotification("Printing…")
         wake.trySend(Unit)
         startQueueDrain()
-        com.farminos.print.work.PrintQueueDrainWorker.enqueue(this)
+        com.farminos.print.work.PrintQueueDrainWorker
+            .enqueue(this)
     }
 
     private fun updateNotification(text: String) {

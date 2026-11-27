@@ -78,6 +78,12 @@ class PrintQueueRepository(
         )
     }
 
+    /** Marks a job that has not started printing as cancelled and removes its stored PDF. */
+    suspend fun cancel(job: PrintJobEntity) {
+        updateState(job, PrintJobState.CANCELLED)
+        File(job.sourcePath).takeIf { it.parentFile?.name == jobsDir.name }?.delete()
+    }
+
     suspend fun deleteJob(job: PrintJobEntity) {
         File(job.sourcePath).takeIf { it.parentFile?.name == jobsDir.name }?.delete()
         dao.deleteById(job.id)

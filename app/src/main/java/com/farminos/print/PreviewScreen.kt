@@ -77,7 +77,15 @@ fun PreviewScreen(
                 ?: settings.defaultPrinter
         val rendered =
             withContext(Dispatchers.IO) {
-                runCatching { renderPreviewPages(loadedJob.sourcePath) }.getOrElse { emptyList() }
+                runCatching {
+                    // Show exactly the dots the printer will get when the printer is known.
+                    val printer = settings.printersMap[selectedPrinter]
+                    if (printer != null) {
+                        renderPrinterPreview(loadedJob.sourcePath, printer)
+                    } else {
+                        renderPreviewPages(loadedJob.sourcePath)
+                    }
+                }.getOrElse { emptyList() }
             }
         pages = rendered
         if (rendered.isEmpty()) {
@@ -118,7 +126,9 @@ fun PreviewScreen(
                         else -> {
                             LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = androidx.compose.foundation.layout.PaddingValues(10.dp),
+                                contentPadding =
+                                    androidx.compose.foundation.layout
+                                        .PaddingValues(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 items(pages) { page ->
@@ -126,6 +136,8 @@ fun PreviewScreen(
                                         bitmap = page.asImageBitmap(),
                                         contentDescription = "PDF page preview",
                                         modifier = Modifier.fillMaxWidth(),
+                                        // keep printer dots crisp when scaled up to the screen
+                                        filterQuality = androidx.compose.ui.graphics.FilterQuality.None,
                                     )
                                 }
                             }
@@ -258,6 +270,17 @@ private fun jobStateLabel(state: String): String =
         PrintJobState.CANCELLED.name -> "Cancelled"
         else -> state
     }
+
+private fun renderPrinterPreview(
+    sourcePath: String,
+    printer: PrinterSettings,
+): List<Bitmap> {
+    val file = File(sourcePath)
+    if (!file.exists()) return emptyList()
+    return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        pdfToBitmaps(pfd, printer)
+    }
+}
 
 private fun renderPreviewPages(
     sourcePath: String,

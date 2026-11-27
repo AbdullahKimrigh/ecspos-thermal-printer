@@ -5,8 +5,12 @@ import android.graphics.Bitmap
 import android.os.ParcelFileDescriptor
 import com.farminos.print.bluetooth.BluetoothConnectionManager
 import com.farminos.print.bluetooth.isPrinterConnectionError
-import com.farminos.print.logging.PrintLogger
 import com.farminos.print.debug.DummyDriver
+import com.farminos.print.drivers.EplDriver
+import com.farminos.print.drivers.StarDriver
+import com.farminos.print.drivers.TsplDriver
+import com.farminos.print.drivers.ZplDriver
+import com.farminos.print.logging.PrintLogger
 
 // Closeable printer driver abstraction
 abstract class PrinterDriver(
@@ -43,6 +47,17 @@ abstract class PrinterDriver(
         val requested = settings.chunkSize.takeIf { it > 0 } ?: 192
         return (requested.coerceIn(24, 240) / 8) * 8
     }
+
+    /**
+     * Pure black/white version of [bitmap] (the same instance when it already is one, e.g. PDF
+     * pages from PdfRendererPipeline). Drivers must never let a printer library dither again.
+     */
+    protected fun monochrome(bitmap: Bitmap): Bitmap =
+        com.farminos.print.render.ThermalPdfConverter.ensureMonochrome(
+            bitmap,
+            com.farminos.print.render.PdfRendererPipeline
+                .monoMode(settings),
+        )
 
     abstract fun printBitmap(bitmap: Bitmap)
 
@@ -87,7 +102,9 @@ class EscPosDriver(
                     android.bluetooth.BluetoothManager::class.java,
                 )!!
             val device = bluetoothManager.adapter.getRemoteDevice(settings.address)
-            socket = com.dantsu.escposprinter.connection.bluetooth.BluetoothConnection(device)
+            socket =
+                com.dantsu.escposprinter.connection.bluetooth
+                    .BluetoothConnection(device)
             if (settings.keepAlive) {
                 app.escPosBluetoothSockets[settings.address] = socket
             }
@@ -179,13 +196,19 @@ class EscPosDriver(
     }
 
     private fun printBitmapOnce(bitmap: Bitmap) {
-        val prepared = com.farminos.print.render.ThermalPdfConverter.padWidthToByte(bitmap)
+        val mono = monochrome(bitmap)
+        val prepared =
+            com.farminos.print.render.ThermalPdfConverter
+                .padWidthToByte(mono)
         val heightPx = chunkSizePx()
         try {
             for (slice in bitmapSlices(prepared, heightPx)) {
                 try {
+                    // The page is already 1-bit for its full height; dithering here would work
+                    // per slice and leave seams, so DantSu only packs the bits.
                     commands.printImage(
-                        com.dantsu.escposprinter.EscPosPrinterCommands.bitmapToBytes(slice, useDither()),
+                        com.dantsu.escposprinter.EscPosPrinterCommands
+                            .bitmapToBytes(slice, false),
                     )
                     delayForLength(pixelsToCm(slice.height, settings.dpi))
                 } finally {
@@ -195,6 +218,7 @@ class EscPosDriver(
             commands.feedPaper(32)
         } finally {
             if (prepared !== bitmap) recycleBitmaps(prepared)
+            if (mono !== bitmap && mono !== prepared) recycleBitmaps(mono)
         }
         if (settings.cut) {
             commands.cutPaper()
@@ -270,7 +294,9 @@ class CpclDriver(
             socket = app.cpclBluetoothSockets[settings.address]
         }
         if (socket == null || !socket.isConnected) {
-            socket = com.citizen.port.android.BluetoothPort.getInstance()
+            socket =
+                com.citizen.port.android.BluetoothPort
+                    .getInstance()
             socket.connect(settings.address)
             app.cpclBluetoothSockets[settings.address] = socket
         }
@@ -284,7 +310,9 @@ class CpclDriver(
             socket = app.cpclTcpSockets[settings.name]
         }
         if (socket == null || !socket.isConnected) {
-            socket = com.citizen.port.android.WiFiPort.getInstance()
+            socket =
+                com.citizen.port.android.WiFiPort
+                    .getInstance()
             val addressAndPort = settings.address.split(":")
             socket.connect(addressAndPort[0], addressAndPort.getOrNull(1)?.toIntOrNull() ?: 9100)
             app.cpclTcpSockets[settings.name] = socket
@@ -313,9 +341,15 @@ class CpclDriver(
         while (!socket.isConnected) {
             Thread.sleep(100)
         }
-        requestHandlerThread = Thread(com.citizen.request.android.RequestHandler())
+        requestHandlerThread =
+            Thread(
+                com.citizen.request.android
+                    .RequestHandler(),
+            )
         requestHandlerThread.start()
-        cpclPrinter = com.citizen.jpos.printer.CPCLPrinter()
+        cpclPrinter =
+            com.citizen.jpos.printer
+                .CPCLPrinter()
         disconnectOnError {
             printerCheck()
         }
@@ -328,16 +362,18 @@ class CpclDriver(
             cpclPrinter.setMedia(com.citizen.jpos.command.CPCLConst.CMP_CPCL_LABEL)
         }
         val tileSize = 36
-        val tiles = bitmapNonEmptyTiles(bitmap, tileSize).toList()
+        val mono = monochrome(bitmap)
+        val tiles = bitmapNonEmptyTiles(mono, tileSize).toList()
         try {
             tiles.forEach {
-                val tileBitmap = Bitmap.createBitmap(bitmap, it.x, it.y, it.width, it.height)
+                val tileBitmap = Bitmap.createBitmap(mono, it.x, it.y, it.width, it.height)
                 disconnectOnError {
                     cpclPrinter.printBitmap(tileBitmap, it.x, it.y)
                 }
-                if (tileBitmap !== bitmap) tileBitmap.recycle()
+                if (tileBitmap !== mono) tileBitmap.recycle()
             }
         } finally {
+            if (mono !== bitmap) recycleBitmaps(mono)
         }
         disconnectOnError {
             cpclPrinter.printForm()
@@ -378,6 +414,10 @@ fun createDriver(
             Driver.ESC_POS -> ::EscPosDriver
             Driver.CPCL -> ::CpclDriver
             Driver.DUMMY -> { ctx, settings, _ -> DummyDriver(ctx, settings) }
+            Driver.ZPL -> ::ZplDriver
+            Driver.TSPL -> ::TsplDriver
+            Driver.EPL -> ::EplDriver
+            Driver.STAR -> ::StarDriver
             else -> throw Exception("Unrecognized driver in settings")
         }
     return driverClass(ctx, printerSettings, connectionManager)

@@ -15,6 +15,7 @@ Print Odoo invoices, receipts, and labels from your Android phone without a desk
 What you can do
 • Pair Bluetooth receipt printers such as Epson TM-P20II and similar ESC/POS models
 • Add Wi-Fi / LAN printers by IP and port
+• Print directly from Odoo or any ERP open in Chrome on the phone — the PDF goes straight to the printer, no download (Direct Print API, local only)
 • Auto-print PDFs that Odoo Mobile saves to Downloads
 • Share a PDF or HTML report from Odoo (or any app) to Thermal Printer
 • Use Android Print preview and select Thermal Printer
@@ -23,10 +24,11 @@ What you can do
 Paper and quality
 • 58 mm and 80 mm roll presets
 • Crops empty PDF margins so A4 Odoo invoices fill the roll
-• High-contrast raster for readable text on thermal paper
+• Sharp text mode: pages are rendered at 3× printer resolution and converted to clean black dots
+• Supports ESC/POS, Citizen CPCL, Zebra ZPL, TSC/Xprinter TSPL, EPL2 and Star printers
 
 Privacy
-No account. No ads. No analytics SDK. Printer addresses and print files are stored only on this phone.
+No account. No ads. No analytics SDK. Printer addresses and print files are stored only on this phone. The Direct Print API listens only on the phone itself (127.0.0.1) unless you allow Wi-Fi access, and every request needs your private token.
 
 Setup
 1. Pair your printer in Android Bluetooth settings

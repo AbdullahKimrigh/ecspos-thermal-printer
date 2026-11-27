@@ -1,10 +1,10 @@
 package com.farminos.print
 
 import android.app.Application
-import android.content.pm.ApplicationInfo
 import android.bluetooth.BluetoothDevice
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import com.citizen.port.android.BluetoothPort
 import com.citizen.port.android.WiFiPort
@@ -12,8 +12,8 @@ import com.dantsu.escposprinter.connection.bluetooth.BluetoothConnection
 import com.dantsu.escposprinter.connection.tcp.TcpConnection
 import com.farminos.print.bluetooth.BluetoothConnectionManager
 import com.farminos.print.debug.DebugPrinterSetup
-import com.farminos.print.render.PaperPresets
 import com.farminos.print.receiver.BluetoothStateReceiver
+import com.farminos.print.render.PaperPresets
 import com.farminos.print.service.PrintForegroundService
 import com.farminos.print.settingsDataStore
 import com.farminos.print.work.CacheCleanupWorker
@@ -41,7 +41,7 @@ class OpenESCPOSPrintService : Application() {
         appScope.launch {
             migratePrinterDefaults()
             val settings = settingsDataStore.data.first()
-            if (settings.autoPrintEnabled && settings.defaultPrinter.isNotBlank()) {
+            if ((settings.autoPrintEnabled && settings.defaultPrinter.isNotBlank()) || settings.apiEnabled) {
                 PrintForegroundService.start(this@OpenESCPOSPrintService)
             }
             if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {

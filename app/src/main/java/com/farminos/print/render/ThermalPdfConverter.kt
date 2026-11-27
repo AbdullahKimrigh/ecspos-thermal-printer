@@ -56,6 +56,66 @@ object ThermalPdfConverter {
         return padWidthToByte(scaled)
     }
 
+    /** Luminance 0..255 per pixel, transparent pixels composited onto white paper. */
+    fun toGray(bitmap: Bitmap): IntArray {
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val a = p ushr 24
+            val lum = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+            pixels[i] = if (a == 255) lum else (lum * a + 255 * (255 - a)) / 255
+        }
+        return pixels
+    }
+
+    fun monoToBitmap(mono: MonoBitmap): Bitmap {
+        val width = mono.width
+        val height = mono.height
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) {
+            val base = y * width
+            for (x in 0 until width) {
+                pixels[base + x] = if (mono.isBlack(x, y)) Color.BLACK else Color.WHITE
+            }
+        }
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    /** Packs a bitmap that is already pure black/white, or converts it with [mode] if it is not. */
+    fun toMonoBitmap(
+        bitmap: Bitmap,
+        mode: Monochrome.Mode,
+    ): MonoBitmap {
+        val gray = toGray(bitmap)
+        val isPure = gray.all { it == 0 || it == 255 }
+        return if (isPure) {
+            Monochrome.threshold(gray, bitmap.width, bitmap.height, 128)
+        } else {
+            val sharpened = Monochrome.sharpen(gray, bitmap.width, bitmap.height)
+            Monochrome.convert(sharpened, bitmap.width, bitmap.height, mode)
+        }
+    }
+
+    /**
+     * Returns [bitmap] itself if every pixel is already pure black or white, otherwise a new
+     * pure black/white bitmap. Lets drivers accept images from any source (share intent, HTML)
+     * while PDF pages that went through [PdfRendererPipeline] pass through untouched.
+     */
+    fun ensureMonochrome(
+        bitmap: Bitmap,
+        mode: Monochrome.Mode,
+    ): Bitmap {
+        val gray = toGray(bitmap)
+        if (gray.all { it == 0 || it == 255 }) return bitmap
+        val sharpened = Monochrome.sharpen(gray, bitmap.width, bitmap.height)
+        return monoToBitmap(Monochrome.convert(sharpened, bitmap.width, bitmap.height, mode))
+    }
+
+    fun findContentBounds(bitmap: Bitmap): Rect? = findInkBounds(bitmap)
+
     fun binarizeForThreshold(bitmap: Bitmap): Bitmap {
         val width = bitmap.width
         val height = bitmap.height
@@ -113,12 +173,11 @@ object ThermalPdfConverter {
         return column.any { !isPaperWhite(it) }
     }
 
-    private fun isPaperWhite(pixel: Int): Boolean {
-        return Color.red(pixel) > 246 &&
+    private fun isPaperWhite(pixel: Int): Boolean =
+        Color.red(pixel) > 246 &&
             Color.green(pixel) > 246 &&
             Color.blue(pixel) > 246 &&
             Color.alpha(pixel) > 16
-    }
 
     private fun luminance(pixel: Int): Int {
         val r = Color.red(pixel)
