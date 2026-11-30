@@ -17,6 +17,7 @@ import android.printservice.PrintService
 import android.printservice.PrinterDiscoverySession
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.farminos.print.bluetooth.userFacingPrintError
 import com.farminos.print.logging.PrintLogger
 import com.farminos.print.queue.PrintJobState
 import com.farminos.print.queue.PrintQueueRepository
@@ -229,7 +230,7 @@ class FarminOSPrintService : PrintService() {
             } catch (exception: Exception) {
                 PrintLogger.error(PrintLogger.TAG_QUEUE, "System print job failed", exception)
                 withContext(Dispatchers.Main) {
-                    printJob.fail(exception.message)
+                    printJob.fail(userFacingPrintError(exception))
                 }
             }
         }

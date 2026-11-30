@@ -2,6 +2,7 @@ package com.farminos.print.queue
 
 import android.content.Context
 import com.farminos.print.logging.PrintLogger
+import kotlinx.coroutines.flow.Flow
 import java.io.File
 import java.security.MessageDigest
 
@@ -21,6 +22,7 @@ class PrintQueueRepository(
         sourceUri: String? = null,
         maxRetries: Int = 3,
         contentHash: String? = null,
+        startState: PrintJobState = PrintJobState.PENDING,
     ): Long {
         val hash = contentHash ?: hashFile(sourcePath)
         if (hash != null) {
@@ -44,6 +46,7 @@ class PrintQueueRepository(
                 paperWidthMm = paperWidthMm,
                 maxRetries = maxRetries,
                 contentHash = hash,
+                state = startState.name,
             )
         val id = dao.insert(job)
         PrintLogger.info(
@@ -52,9 +55,41 @@ class PrintQueueRepository(
             "jobId" to id,
             "printerId" to printerId,
             "path" to sourcePath,
+            "state" to startState.name,
         )
         return id
     }
+
+    /** Moves a job that is awaiting user confirmation in the preview screen into the actual print queue. */
+    suspend fun confirmPreview(
+        job: PrintJobEntity,
+        printerId: String,
+        copies: Int = job.copies,
+    ) {
+        dao.update(
+            job.copy(
+                printerId = printerId,
+                copies = copies,
+                state = PrintJobState.PENDING.name,
+                retryCount = 0,
+                errorMessage = null,
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    /** Marks a job that has not started printing as cancelled and removes its stored PDF. */
+    suspend fun cancel(job: PrintJobEntity) {
+        updateState(job, PrintJobState.CANCELLED)
+        File(job.sourcePath).takeIf { it.parentFile?.name == jobsDir.name }?.delete()
+    }
+
+    suspend fun deleteJob(job: PrintJobEntity) {
+        File(job.sourcePath).takeIf { it.parentFile?.name == jobsDir.name }?.delete()
+        dao.deleteById(job.id)
+    }
+
+    fun observeRecentJobs(): Flow<List<PrintJobEntity>> = dao.observeRecentJobs()
 
     suspend fun copyToJobStorage(
         source: File,
@@ -72,6 +107,18 @@ class PrintQueueRepository(
                 PrintJobState.RETRYING.name,
             ),
         )
+
+    suspend fun claimNextPending(): PrintJobEntity? {
+        val job = getNextPending() ?: return null
+        val claimed =
+            job.copy(
+                state = PrintJobState.RENDERING.name,
+                updatedAt = System.currentTimeMillis(),
+                errorMessage = null,
+            )
+        dao.update(claimed)
+        return claimed
+    }
 
     suspend fun updateState(
         job: PrintJobEntity,
@@ -137,6 +184,13 @@ class PrintQueueRepository(
 
     suspend fun purgeOldCompleted(maxAgeMs: Long = 7 * 24 * 60 * 60 * 1000L) {
         dao.purgeCompleted(System.currentTimeMillis() - maxAgeMs)
+    }
+
+    /** Deletes finished jobs (completed/failed/cancelled) older than [maxAgeMs], including their leftover files. */
+    suspend fun purgeOldJobs(maxAgeMs: Long = 7 * 24 * 60 * 60 * 1000L): Int {
+        val stale = dao.getOldTerminalJobs(System.currentTimeMillis() - maxAgeMs)
+        stale.forEach { deleteJob(it) }
+        return stale.size
     }
 
     fun hashFile(path: String): String? {

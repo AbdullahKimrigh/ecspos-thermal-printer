@@ -18,9 +18,11 @@ class DummyDriver(
         pageIndex++
         val outputDir = File(context.getExternalFilesDir(null), "dummy_prints").apply { mkdirs() }
         val outputFile = File(outputDir, "page_${System.currentTimeMillis()}_$pageIndex.png")
+        val mono = monochrome(bitmap)
         FileOutputStream(outputFile).use { stream ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+            mono.compress(Bitmap.CompressFormat.PNG, 100, stream)
         }
+        if (mono !== bitmap) mono.recycle()
         PrintLogger.info(
             PrintLogger.TAG_ESCPOS,
             "Dummy printer output saved",

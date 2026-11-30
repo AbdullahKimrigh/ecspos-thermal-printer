@@ -9,6 +9,7 @@ import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 enum class PrintJobState {
+    PENDING_PREVIEW,
     PENDING,
     RENDERING,
     WAITING,
@@ -77,4 +78,10 @@ interface PrintJobDao {
 
     @Query("DELETE FROM print_jobs WHERE state = 'COMPLETED' AND createdAt < :before")
     suspend fun purgeCompleted(before: Long)
+
+    @Query("SELECT * FROM print_jobs WHERE state IN ('COMPLETED', 'FAILED', 'CANCELLED') AND updatedAt < :before")
+    suspend fun getOldTerminalJobs(before: Long): List<PrintJobEntity>
+
+    @Query("DELETE FROM print_jobs WHERE id = :id")
+    suspend fun deleteById(id: Long)
 }

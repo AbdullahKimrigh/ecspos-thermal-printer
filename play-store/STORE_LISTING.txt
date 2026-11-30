@@ -1,0 +1,56 @@
+Google Play — unique store listing for Thermal Printer (com.amk.ecspos)
+Do not reuse the old “3rd party / socket protocol” text.
+
+App name (max 30)
+Thermal Printer
+
+Short description (max 80) — 72 characters
+Print Odoo invoices to ESC/POS thermal printers over Bluetooth or Wi-Fi.
+
+Full description (paste as-is)
+Thermal Printer is a local print companion for shops, kitchens, and delivery teams using ESC/POS or Citizen thermal printers.
+
+Print Odoo invoices, receipts, and labels from your Android phone without a desktop, IoT box, or vendor cloud. PDFs stay on the device. The app converts each page to thermal width (58 mm or 80 mm) and sends ESC/POS commands over Bluetooth or a local network printer.
+
+What you can do
+• Pair Bluetooth receipt printers such as Epson TM-P20II and similar ESC/POS models
+• Add Wi-Fi / LAN printers by IP and port
+• Print directly from Odoo or any ERP open in Chrome on the phone — the PDF goes straight to the printer, no download (Direct Print API, local only)
+• Auto-print PDFs that Odoo Mobile saves to Downloads
+• Share a PDF or HTML report from Odoo (or any app) to Thermal Printer
+• Use Android Print preview and select Thermal Printer
+• Keep a background print queue so jobs continue after you leave the screen
+
+Paper and quality
+• 58 mm and 80 mm roll presets
+• Crops empty PDF margins so A4 Odoo invoices fill the roll
+• Sharp text mode: pages are rendered at 3× printer resolution and converted to clean black dots
+• Supports ESC/POS, Citizen CPCL, Zebra ZPL, TSC/Xprinter TSPL, EPL2 and Star printers
+
+Privacy
+No account. No ads. No analytics SDK. Printer addresses and print files are stored only on this phone. The Direct Print API listens only on the phone itself (127.0.0.1) unless you allow Wi-Fi access, and every request needs your private token.
+
+Setup
+1. Pair your printer in Android Bluetooth settings
+2. Open Thermal Printer, enable the device, and set it as default
+3. Turn on auto-print and grant Downloads access if you print from Odoo Mobile
+4. Disable battery optimization so background printing can finish
+
+Thermal Printer is built for on-device ESC/POS printing. It is not a generic document cloud printer and does not route your invoices through a third-party server.
+
+Open source
+Thermal Printer is free software under the GNU GPL v3, based on open-escpos-print-service by FarmInOS.
+Source code: https://github.com/AbdullahKimrigh/ecspos-thermal-printer
+
+Graphic files in this folder
+• app-icon-512.png — 512 x 512 (App icon)
+• feature-graphic-1024x500.png — 1024 x 500 (Feature graphic)
+• phone-screenshot-1.png to phone-screenshot-4.png — 1080 x 1920 (Phone screenshots)
+
+Also take 2 real screenshots on your phone of the actual app (printer list + auto-print screen) and upload those first if Play asks for a closer match to the live UI.
+
+Category
+Tools (or Productivity)
+
+Tags
+thermal printer, ESC/POS, Odoo, receipt, Bluetooth printer, invoice

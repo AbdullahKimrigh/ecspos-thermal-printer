@@ -2,8 +2,8 @@
 
 This is an Android app that provides a [PrintService](https://developer.android.com/reference/android/printservice/PrintService) for label and receipt printers.
 
-It supports ESC/POS printers like the Netum G5 or MTP-II.
-It also supports Citizen printers using the CPCL protocol.
+It supports ESC/POS printers like the Netum G5 or MTP-II, Citizen printers using the CPCL protocol,
+Zebra (ZPL), TSC / Xprinter (TSPL), Eltron / Zebra (EPL2) and Star (StarPRNT) printers.
 
 You can connect printers through Bluetooth or a TCP socket.
 
@@ -15,6 +15,20 @@ You can connect printers through Bluetooth or a TCP socket.
  * the Bluetooth printers should be there, configure the paper size;
  * for TCP printers, just add an address and a port separated by a ":" and configure the paper size;
  * you should now be able to print from any Android app (Chromium, image gallery, etc...).
+
+## Direct printing from Odoo or any ERP (no download)
+Enable **Direct Print API** in the app. The app then listens on `http://127.0.0.1:8089`, and a web page on the same phone
+(e.g. Odoo in Chrome) can POST a PDF straight to the printer:
+
+```js
+await fetch("http://127.0.0.1:8089/print", {
+  method: "POST",
+  headers: { "Content-Type": "application/pdf", "X-Print-Token": "<token shown in the app>" },
+  body: pdfBlob,
+});
+```
+
+See [docs/direct-print-api.md](docs/direct-print-api.md) for all endpoints, error codes and an Odoo 18 example.
 
 ## Using through an intent
 If you need to print from an app that does not support printing, or without going through the Android printer selection screen,
@@ -74,7 +88,6 @@ There are speed limits and delays that you can set in each printer settings; if 
 
 ## TODO
 Some things are not implemented yet:
- * a document print queue;
  * discovery of network printers through mDNS.
 
 ## Linter
