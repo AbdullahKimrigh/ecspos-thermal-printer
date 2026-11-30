@@ -1,0 +1,149 @@
+# Builds a signed APK and publishes a GitHub Release whenever code lands on main.
+#
+# A release is created only when versionName in app/build.gradle.kts is new (no tag
+# v<versionName> exists yet). Merges that don't bump the version just build and test.
+#
+# Each release gets two copies of the APK:
+#   ThermalPrinter-<version>.apk  - fixed to that version
+#   ThermalPrinter.apk            - keeps this permanent link working:
+#   https://github.com/<owner>/<repo>/releases/latest/download/ThermalPrinter.apk
+#
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   KEYSTORE_BASE64     base64 of the upload keystore file
+#   KEYSTORE_PASSWORD   keystore password
+#   KEY_ALIAS           key alias
+#   KEY_PASSWORD        key password
+
+name: Release APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version from build.gradle.kts
+        id: version
+        run: |
+          name=$(sed -n 's/.*versionName = .*?: "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)
+          code=$(sed -n 's/.*versionCode = .*?: \([0-9]*\).*/\1/p' app/build.gradle.kts | head -1)
+          if [ -z "$name" ] || [ -z "$code" ]; then
+            echo "Could not read versionName/versionCode from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "tag=v$name" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$name" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Tag v$name already exists - building and testing only, no release. Bump versionName/versionCode to publish."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests
+        run: ./gradlew testDebugUnitTest --console=plain
+
+      - name: Check signing secrets
+        if: steps.version.outputs.exists == 'false'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository secret $name is missing" >&2
+              exit 1
+            fi
+          done
+
+      - name: Build signed release APK
+        if: steps.version.outputs.exists == 'false'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          CM_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          CM_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          CM_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          export CM_KEYSTORE_PATH="$RUNNER_TEMP/upload.keystore"
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$CM_KEYSTORE_PATH"
+          ./gradlew assembleRelease --console=plain
+          rm -f "$CM_KEYSTORE_PATH"
+
+      - name: Verify APK signature and version
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          apk=app/build/outputs/apk/release/app-release.apk
+          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$build_tools/apksigner" verify --print-certs "$apk" | grep -E "certificate DN|SHA-256"
+          badging=$("$build_tools/aapt" dump badging "$apk" | head -1)
+          echo "$badging"
+          echo "$badging" | grep -q "versionName='${{ steps.version.outputs.name }}'" || {
+            echo "::error::APK versionName does not match ${{ steps.version.outputs.name }}" >&2
+            exit 1
+          }
+
+      - name: Publish GitHub release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.version.outputs.name }}
+          CODE: ${{ steps.version.outputs.code }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/ThermalPrinter-$NAME.apk"
+          cp app/build/outputs/apk/release/app-release.apk dist/ThermalPrinter.apk
+          sha=$(sha256sum dist/ThermalPrinter.apk | cut -d' ' -f1)
+          previous=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          {
+            echo "## Install"
+            echo "1. Download **ThermalPrinter-$NAME.apk** below on your Android phone (Android 7.0 or newer)."
+            echo "2. Open it and allow \"Install unknown apps\" when Android asks."
+            echo
+            echo "**Already installed from Google Play?** Uninstall that version first. The Play Store copy is signed with a different key, so Android won't install this APK over it."
+            echo
+            echo "Permanent link to the newest version: https://github.com/${{ github.repository }}/releases/latest/download/ThermalPrinter.apk"
+            echo
+            echo "Version $NAME (code $CODE) · SHA-256: \`$sha\`"
+            echo
+            if [ -n "$previous" ]; then
+              echo "## Changes since $previous"
+              git log --no-merges --pretty='- %s' "$previous..HEAD"
+              echo
+            fi
+            echo "## License"
+            echo "Free software under the GNU GPL v3, based on [open-escpos-print-service](https://github.com/farminos/open-escpos-print-service) by FarmInOS."
+          } > dist/notes.md
+          gh release create "$TAG" "dist/ThermalPrinter-$NAME.apk" dist/ThermalPrinter.apk \
+            --target "$GITHUB_SHA" \
+            --title "Thermal Printer $NAME" \
+            --notes-file dist/notes.md \
+            --latest
