@@ -20,6 +20,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      test_signed_build:
+        description: "Build and verify the signed APK even if this version is already released (never publishes)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -34,7 +39,7 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -57,20 +62,27 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
+      # The runner image ships the Android SDK; install only what this project
+      # compiles against. (setup-android@v3 fails: it installs the removed "tools" package.)
+      - name: Android SDK packages
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$sdkmanager" ] || sdkmanager=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" "platforms;android-36" "build-tools;35.0.0" "platform-tools" > /dev/null
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
       - name: Unit tests
         run: ./gradlew testDebugUnitTest --console=plain
 
       - name: Check signing secrets
-        if: steps.version.outputs.exists == 'false'
+        if: steps.version.outputs.exists == 'false' || inputs.test_signed_build
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -85,7 +97,7 @@ jobs:
           done
 
       - name: Build signed release APK
-        if: steps.version.outputs.exists == 'false'
+        if: steps.version.outputs.exists == 'false' || inputs.test_signed_build
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           CM_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -98,7 +110,7 @@ jobs:
           rm -f "$CM_KEYSTORE_PATH"
 
       - name: Verify APK signature and version
-        if: steps.version.outputs.exists == 'false'
+        if: steps.version.outputs.exists == 'false' || inputs.test_signed_build
         run: |
           apk=app/build/outputs/apk/release/app-release.apk
           build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
