@@ -16,7 +16,10 @@ val keystoreProperties =
             file.inputStream().use { load(it) }
         }
     }
-val isCi = System.getenv("CI")?.equals("true", ignoreCase = true) == true
+// CI signs only when a keystore path is provided (Codemagic / GitHub Actions release step);
+// other CI steps such as unit tests run without signing secrets.
+val ciKeystorePath: String? = System.getenv("CM_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val hasCiKeystore = ciKeystorePath != null
 val hasLocalReleaseKeystore = !keystoreProperties.getProperty("storeFile").isNullOrBlank()
 
 protobuf {
@@ -57,8 +60,8 @@ android {
 
     signingConfigs {
         create("release") {
-            if (isCi) {
-                storeFile = file(System.getenv("CM_KEYSTORE_PATH")!!)
+            if (hasCiKeystore) {
+                storeFile = file(ciKeystorePath!!)
                 storePassword = System.getenv("CM_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("CM_KEY_ALIAS")
                 keyPassword = System.getenv("CM_KEY_PASSWORD")
@@ -78,7 +81,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            if (isCi || hasLocalReleaseKeystore) {
+            if (hasCiKeystore || hasLocalReleaseKeystore) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
